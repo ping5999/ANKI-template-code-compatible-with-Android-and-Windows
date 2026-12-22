@@ -1,0 +1,2492 @@
+{{问题}}
+<script>
+(function () {
+  var card = document.querySelector('.card');
+  if (!card || !card.isConnected) card = document.querySelector('#qa') || document.body;
+  if (!card) return;
+
+  // 工具栏/面板统一挂到 <html>，避免 card 上的 transform 把 fixed 元素一起缩放
+  var host = document.documentElement || document.body;
+
+  var KEY = 'wb_state_v7';          // 笔画（sessionStorage + localStorage 双写）
+  var KEY_SET = 'wb_settings_v1';   // 所有画笔/橡皮/输入设置（localStorage，长期记忆）
+  var KEY_POS = 'wb_tb_pos_v1';     // 工具栏位置/贴边/收起状态（localStorage，长期记忆）
+  var COLORS = ['#111111', '#e5322d', '#2b6cf6', '#12a150', '#f5a623', '#8b5cf6'];
+  var MAX_SIDE = 16000;        // 画板单边上限（浏览器画布单边 16384 像素）
+  var GROW_MARGIN = 28;        // 笔迹离画板边缘小于该距离（CSS px）时，把画板放大一档
+  var GROW_ANCHOR = 0.5;       // 放大时向左/上扩展所占比例：0.5 = 以初始屏幕区域为中心向四周均匀放大；0 = 只向右/下放大
+
+  var SNAP = 40;
+  var PEEK = 42;
+  var EDGES = ['left', 'right', 'top', 'bottom'];
+  var isBack = !!document.getElementById('wb-back-marker');
+
+  var wb = window.__wb || (window.__wb = {});
+  wb.drawing = false;
+  wb.activeId = null;
+  wb.penActive = false;
+  wb.penId = null;
+  wb.cur = null;
+  wb.mode = null;
+  wb.tool = wb.tool || 'pen';
+  wb.eraseMode = wb.eraseMode || 'area';
+  wb.eraseOneShot = wb.eraseOneShot !== false;   // 默认勾选：橡皮用一次后自动切回画笔
+  wb.allowFinger = !!wb.allowFinger;
+  wb.strokes = wb.strokes || [];
+  wb.undo = wb.undo || [];
+  wb.penColor = wb.penColor || '#111111';
+  wb.penWidth = wb.penWidth || 2.5;
+  wb.penPressure = wb.penPressure !== false;
+  wb.gesturing = false;
+  // 笔迹坐标一律是“卡片坐标”：原点在卡片内边距框左上角，可以为负。
+  wb.bk = wb.bk || 1;       // 画板倍数 k：画板 = 初始屏幕区域长宽同时放大 k 倍（始终与初始区域相似）
+  wb.cl0 = wb.cl0 || 0;     // 卡片原点在页面中的位置（页面坐标：滚动为 0、无变换）
+  wb.ct0 = wb.ct0 || 0;
+  wb.W0 = wb.W0 || 0;       // 初始屏幕区域尺寸（页面坐标）
+  wb.H0 = wb.H0 || 0;
+  wb.bxc = wb.bxc || 0;     // 画板左上角（卡片坐标）
+  wb.byc = wb.byc || 0;
+  wb.paused = !!wb.paused;   // 画板暂停：画布隐藏、不响应书写，用于复制文字
+  wb.inertia = true;         // 惯性滚动 + 方向锁定：全局开启（没有开关）；由脚本接管滚动
+  wb.tbEdge = wb.tbEdge || '';
+  var view = wb.view || (wb.view = { s: 1, tx: 0, ty: 0 });
+  wb._cardSetters = wb._cardSetters || [];
+  wb._cardSetters[wb._cardSetters.length ? 1 : 0] = function (c) { card = c; };
+  for (var _ci = 0; _ci < wb._cardSetters.length; _ci++) wb._cardSetters[_ci](card);
+
+  /* ───────── 存储辅助 ───────── */
+  function getStore(name) {
+    try { return window[name]; } catch (e) { return null; }
+  }
+  function readStore(name, key) {
+    try {
+      var st = getStore(name);
+      if (!st) return null;
+      var s = st.getItem(key);
+      return s ? JSON.parse(s) : null;
+    } catch (e) { return null; }
+  }
+  function writeStore(name, key, str) {
+    try {
+      var st = getStore(name);
+      if (!st) return false;
+      st.setItem(key, str);
+      return true;
+    } catch (e) { return false; }
+  }
+
+  /* ───────── 长期持久化：localStorage + Cookie 双写 ─────────
+     AnkiDroid 每次启动使用不同的本地端口，localStorage 按“协议+主机+端口”隔离，
+     重启后旧数据读不到；Cookie 只按主机区分、不看端口，所以额外写一份 Cookie 作为跨重启的后备。 */
+  function setCookie(name, str) {
+    try {
+      document.cookie = name + '=' + encodeURIComponent(str) +
+        ';max-age=31536000;path=/;SameSite=Lax';
+      return true;
+    } catch (e) { return false; }
+  }
+  function getCookie(name) {
+    try {
+      var parts = (document.cookie || '').split(';');
+      for (var i = 0; i < parts.length; i++) {
+        var kv = parts[i].replace(/^\s+/, '');
+        if (kv.indexOf(name + '=') === 0) return decodeURIComponent(kv.substring(name.length + 1));
+      }
+    } catch (e) {}
+    return null;
+  }
+  function writePersist(key, obj) {
+    obj.ts = Date.now();
+    var str = JSON.stringify(obj);
+    writeStore('localStorage', key, str);
+    setCookie(key, str);
+  }
+  function readPersist(key) {
+    var a = readStore('localStorage', key);
+    var b = null;
+    try { var c = getCookie(key); b = c ? JSON.parse(c) : null; } catch (e) { b = null; }
+    if (a && b) return (b.ts || 0) > (a.ts || 0) ? b : a;
+    return a || b;
+  }
+
+  /* ───────── 设置：自动保存 / 启动时恢复（整个页面生命周期只读一次） ───────── */
+  function saveSettings() {
+    writePersist(KEY_SET, {
+      tool: wb.tool, eraseMode: wb.eraseMode, eraseOneShot: wb.eraseOneShot,
+      allowFinger: wb.allowFinger,
+      penColor: wb.penColor, penWidth: wb.penWidth, penPressure: wb.penPressure
+    });
+  }
+  function loadSettings() {
+    var s = readPersist(KEY_SET);
+    if (!s) return;
+    if (s.tool === 'pen' || s.tool === 'eraser') wb.tool = s.tool;
+    if (s.eraseMode === 'area' || s.eraseMode === 'stroke') wb.eraseMode = s.eraseMode;
+    if (typeof s.eraseOneShot === 'boolean') wb.eraseOneShot = s.eraseOneShot;
+    if (typeof s.allowFinger === 'boolean') wb.allowFinger = s.allowFinger;
+    if (typeof s.penColor === 'string' && /^#[0-9a-f]{6}$/i.test(s.penColor)) wb.penColor = s.penColor;
+    var pw = parseFloat(s.penWidth);
+    if (pw >= 1 && pw <= 12) wb.penWidth = pw;
+    if (typeof s.penPressure === 'boolean') wb.penPressure = s.penPressure;
+  }
+  if (!wb._settingsLoaded) {
+    wb._settingsLoaded = true;
+    loadSettings();
+  }
+
+  // 笔迹画在许多 256×256（CSS px）的小瓦片画布上，而不是一整块大画布：
+  // 只有“有墨迹且在可视范围附近”的瓦片才会存在，离开可视范围的会被回收。
+  // 画板再大，内存和每次落笔的绘制开销都只和屏幕大小有关（一整块大画布超过 GPU 单边上限后
+  // 会退化成 CPU 渲染，每画一笔都要整块重新上传，这就是画板放大后卡顿的原因）。
+  var layer = wb.layer;
+  if (!layer) {
+    layer = document.createElement('div');
+    layer.id = 'wb-layer';          // 裁剪框：位置和大小 = 画板；超出画板的瓦片部分被裁掉，不会撑大页面
+    layer.style.cssText = 'position:absolute;overflow:hidden;pointer-events:none;z-index:10;';
+    var inner = document.createElement('div');
+    inner.style.cssText = 'position:absolute;width:0;height:0;';   // 内层原点 = 卡片原点，瓦片按卡片坐标摆放
+    layer.appendChild(inner);
+    wb.layer = layer;
+    wb.inner = inner;
+    wb.tiles = {};
+    wb.inkTiles = {};
+  }
+  if (layer.parentNode !== card) card.appendChild(layer);
+  // 用 visibility 而不是 display：隐藏时仍保留布局位置
+  layer.style.visibility = wb.paused ? 'hidden' : '';
+  wb.dpr = Math.min(window.devicePixelRatio || 1, 3);
+  // 画布是绝对定位，溢出部分不一定被页面当作可滚动内容（取决于 Anki 的外层容器）。
+  // 所以在卡片末尾放一个文档流内的占位元素，把卡片撑到与画布同高，滚动条因此可靠出现。
+  var ext = wb.extender;
+  if (!ext) {
+    ext = document.createElement('div');
+    ext.id = 'wb-extender';
+    ext.style.cssText = 'height:0;width:1px;margin:0;padding:0;border:0;pointer-events:none;visibility:hidden;clear:both;';
+    wb.extender = ext;
+  }
+  if (ext.parentNode !== card) card.appendChild(ext);
+
+  var cs = getComputedStyle(card);
+  if (cs.position === 'static') card.style.position = 'relative';
+  if (cs.overflow === 'hidden') card.style.overflow = 'visible';
+  if (wb._origTransform === undefined) wb._origTransform = card.style.transform || '';
+
+  function r1(v) { return Math.round(v * 10) / 10; }
+  function dist2(ax, ay, bx, by) { var dx = ax - bx, dy = ay - by; return dx * dx + dy * dy; }
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+  // 可视区域尺寸（不含滚动条）：无限画布出现滚动条后，工具栏/画布宽度仍按真实可视区计算
+  function VW() {
+    var a = window.innerWidth || 0, b = document.documentElement.clientWidth || 0, v = window.visualViewport;
+    var r = b > 0 ? Math.min(a || b, b) : a;
+    return (v && v.width > 0) ? Math.min(r || Math.round(v.width), Math.round(v.width)) : r;
+  }
+  function VH() {
+    var a = window.innerHeight || 0, b = document.documentElement.clientHeight || 0, v = window.visualViewport;
+    var r = b > 0 ? Math.min(a || b, b) : a;
+    return (v && v.height > 0) ? Math.min(r || Math.round(v.height), Math.round(v.height)) : r;
+  }
+  // 工具栏用的“屏幕尺寸”（屏幕像素）：通常等于 VW/VH；页面被浏览器缩放时按可视视口换算
+  function UW() { var v = window.visualViewport; return (v && v.scale > 1.01) ? Math.round(v.width * v.scale) : VW(); }
+  function UH() { var v = window.visualViewport; return (v && v.scale > 1.01) ? Math.round(v.height * v.scale) : VH(); }
+  function vvOff() {
+    var v = window.visualViewport;
+    return v ? { x: v.offsetLeft || 0, y: v.offsetTop || 0 } : { x: 0, y: 0 };
+  }
+  // 工具栏、图标、设置面板、滚动条都放在同一个“UI 根”里，UI 根固定在屏幕左上角：
+  // 1) 用 visualViewport 的偏移/缩放抵消页面的缩放与平移；
+  // 2) 再测一次它的真实位置做闭环校正——不管它因为什么原因（卡片变换、页面滚动、布局视口变化）
+  //    被带离了屏幕左上角，都会被立刻拉回，所以工具栏始终以“屏幕位置”为准，与卡片位置无关。
+  function pinUI() {
+    var ui = wb.ui;
+    if (!ui) return;
+    var v = window.visualViewport;
+    var sc = (v && v.scale > 0) ? v.scale : 1;
+    var ox = v ? v.offsetLeft : 0, oy = v ? v.offsetTop : 0;
+    var w = UW() + 'px', h = UH() + 'px';
+    if (ui.style.width !== w) ui.style.width = w;
+    if (ui.style.height !== h) ui.style.height = h;
+    function setTf(x, y) {
+      var tf = 'translate(' + x + 'px,' + y + 'px)' + (Math.abs(sc - 1) > 0.01 ? ' scale(' + (1 / sc) + ')' : '');
+      if (ui._tf !== tf) { ui._tf = tf; ui.style.transform = tf; ui.style.transformOrigin = '0 0'; }
+    }
+    setTf(ox, oy);
+    var r = ui.getBoundingClientRect();
+    var dx = r.left - ox, dy = r.top - oy;
+    if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) setTf(ox - dx, oy - dy);
+  }
+
+  /* ───────── 画板：以初始屏幕区域为基准，按倍数 k 同比例向外放大 ─────────
+     页面坐标：滚动为 0、无变换时的页面坐标（原点 = 页面左上角）。
+     初始屏幕区域 = [0,W0]×[0,H0]。画板 = 该区域长宽同时放大 k 倍，
+     向左/上占 GROW_ANCHOR、向右/下占其余，所以画板永远是和初始区域相似的一个矩形，
+     任何方向需要延伸时统一把 k 加 1，不再区分方向。 */
+  function kMax() {
+    var W0 = wb.W0 || 1, H0 = wb.H0 || 1;
+    return Math.max(1, Math.min(Math.floor(MAX_SIDE / W0), Math.floor(MAX_SIDE / H0)));
+  }
+  function boardRectD(k) {
+    var W0 = wb.W0 || 1, H0 = wb.H0 || 1;
+    var x0 = -GROW_ANCHOR * (k - 1) * W0, y0 = -GROW_ANCHOR * (k - 1) * H0;
+    return { x0: x0, y0: y0, x1: x0 + k * W0, y1: y0 + k * H0 };
+  }
+  // 画板在卡片坐标下的位置与尺寸（取整，保证画布与卡片内容像素对齐）。
+  // 取整带 0.002 的容差：卡片位置恰好是整数时，浮点误差不会让取整结果来回跳变
+  // （跳变会导致画布反复重新分配并重绘，既卡顿又会让笔迹错位一像素）。
+  function fl(v) { return Math.floor(v + 0.002); }
+  function boardCardRect(k) {
+    var B = boardRectD(k);
+    var x0 = fl(B.x0 - wb.cl0), y0 = fl(B.y0 - wb.ct0);
+    var x1 = fl(B.x1 - wb.cl0), y1 = fl(B.y1 - wb.ct0);
+    return { x0: x0, y0: y0, w: Math.max(1, x1 - x0), h: Math.max(1, y1 - y0) };
+  }
+
+  /* ───────── 锁定模式 ─────────
+     放大（缩放）或画板已放大（k>1）时，页面不再靠系统滚动，
+     所有平移都用 view.tx / view.ty（变换）完成：横竖两个方向同一套机制，自由斜向移动，不会“撞墙”。
+     进入/退出锁定时把页面当前的滚动量折算进变换/折算回滚动，屏幕上看不到任何跳动。 */
+  // Anki / AnkiDroid 里真正滚动的元素不一定是 window（可能是 html、body、#qa 或卡片的祖先）。
+  // 归位、折算滚动、测量位置都必须看全这些容器，否则 window 的滚动量是 0，
+  // 而真正的容器停在“偏下”的位置，怎么归位都回不去。
+  function scrollers() {
+    var list = [];
+    function add(el) { if (el && list.indexOf(el) < 0) list.push(el); }
+    add(document.scrollingElement); add(document.documentElement); add(document.body);
+    add(document.getElementById('qa'));
+    for (var el = card; el && el !== document.documentElement; el = el.parentElement) add(el);
+    return list;
+  }
+  function scrollOffset() {   // 各容器滚动量中的最大值（通常只有一个在滚动）
+    var sx = window.pageXOffset || 0, sy = window.pageYOffset || 0, l = scrollers();
+    for (var i = 0; i < l.length; i++) {
+      if ((l[i].scrollLeft || 0) > sx) sx = l[i].scrollLeft;
+      if ((l[i].scrollTop || 0) > sy) sy = l[i].scrollTop;
+    }
+    return { x: sx, y: sy };
+  }
+  function setScrollPos(x, y) {
+    try { window.scrollTo({ left: x, top: y, behavior: 'instant' }); } catch (e) { window.scrollTo(x, y); }
+    var l = scrollers();
+    for (var i = 0; i < l.length; i++) {
+      var el = l[i];
+      if ((el.scrollLeft || 0) === x && (el.scrollTop || 0) === y) continue;
+      try { el.scrollTo({ left: x, top: y, behavior: 'instant' }); } catch (e) { el.scrollLeft = x; el.scrollTop = y; }
+    }
+  }
+  // 扫描全部元素：返回带滚动量的元素（卡片内部、模板自己的可滚动容器也在其中）
+  function scrolledElements() {
+    var out = [], all = document.querySelectorAll('*');
+    for (var i = 0; i < all.length; i++) {
+      var el = all[i];
+      if ((el.scrollTop || 0) !== 0 || (el.scrollLeft || 0) !== 0) out.push(el);
+    }
+    return out;
+  }
+  function zeroInner() {
+    var l = scrolledElements();
+    for (var i = 0; i < l.length; i++) {
+      try { l[i].scrollTo({ left: 0, top: 0, behavior: 'instant' }); } catch (e) { l[i].scrollTop = 0; l[i].scrollLeft = 0; }
+    }
+  }
+  function zeroScroll() { setScrollPos(0, 0); }
+  // 把页面滚动量吸收进平移（view.tx/ty），再清零滚动。wb._resid 记录“清零后仍残留的滚动量”
+  //（有些容器清不掉），之后只吸收新增的部分，避免同一份偏移被重复计入。
+  function absorbScroll() {
+    var so = scrollOffset(), r = wb._resid || { x: 0, y: 0 };
+    var dx = so.x - r.x, dy = so.y - r.y;
+    if (!dx && !dy) return false;
+    view.tx -= dx; view.ty -= dy;
+    zeroScroll();
+    wb._resid = scrollOffset();
+    return true;
+  }
+
+  function wantLock() { return ((wb.bk || 1) > 1 || wb.inertia) && !wb.paused; }
+  function setLock(on) {
+    on = !!on;
+    if (on === !!wb._lk) return;
+    var h = document.documentElement;
+    wb._lk = on;
+    if (on) {
+      var so = scrollOffset(), sx = so.x, sy = so.y;
+      // 隐藏滚动条会让页面瞬间变宽、文字重排（表现为抖动）：用 scrollbar-gutter 保留滚动条占位
+      var sbw = Math.max(0, (window.innerWidth || 0) - (h.clientWidth || 0));
+      wb._ovh = h.style.overflow;
+      wb._sb = [h.style.scrollBehavior, document.body ? document.body.style.scrollBehavior : ''];
+      h.style.scrollBehavior = 'auto';
+      if (document.body) document.body.style.scrollBehavior = 'auto';
+      wb._sg = h.style.scrollbarGutter;
+      wb._pr = h.style.paddingRight;
+      h.style.overflow = 'hidden';
+      if (sbw > 0) {
+        var gutter = false;
+        try { gutter = !!(window.CSS && CSS.supports && CSS.supports('scrollbar-gutter', 'stable')); } catch (e) {}
+        if (gutter) h.style.scrollbarGutter = 'stable';
+        else h.style.paddingRight = sbw + 'px';
+      }
+      if (sx || sy) absorbScroll();
+    } else {
+      wb._vvC = { x: 0, y: 0 };
+      h.style.overflow = wb._ovh || '';
+      if (wb._sb) { h.style.scrollBehavior = wb._sb[0] || ''; if (document.body) document.body.style.scrollBehavior = wb._sb[1] || ''; }
+      h.style.scrollbarGutter = wb._sg || '';
+      h.style.paddingRight = wb._pr || '';
+      if (view.s <= 1.0001) {
+        var nx = Math.max(0, -view.tx), ny = Math.max(0, -view.ty);
+        view.tx = 0; view.ty = 0;
+        if (nx || ny) setScrollPos(nx, ny);
+      }
+    }
+  }
+  function applyTransform() {
+    // 如果卡片元素换过（Anki 桌面版翻到背面时可能换元素），旧元素上残留的平移要清掉，
+    // 否则里面的文字会带着旧的平移，而笔迹（挂在新卡片上）却在初始位置，两者就错开了
+    var xs = wb._xf || (wb._xf = []);
+    if (xs.indexOf(card) < 0) xs.push(card);
+    for (var xi = 0; xi < xs.length; xi++) {
+      var old = xs[xi];
+      if (old !== card && old.style && (old.style.transform || old.style.transformOrigin)) { old.style.transform = ''; old.style.transformOrigin = ''; }
+    }
+    var base = wb._origTransform || '';
+    if (Math.abs(view.s - 1) < 0.0001 && Math.abs(view.tx) < 0.5 && Math.abs(view.ty) < 0.5) {
+      if (card.style.transform !== base) card.style.transform = base;
+      if (card.style.transformOrigin) card.style.transformOrigin = '';
+    } else {
+      card.style.transformOrigin = '0 0';
+      card.style.transform = 'translate(' + (Math.round(view.tx * 100) / 100) + 'px,' +
+        (Math.round(view.ty * 100) / 100) + 'px) scale(' + (Math.round(view.s * 1000) / 1000) + ')';
+    }
+    pinUI();   // 卡片变换之后，工具栏仍钉在屏幕上
+  }
+  function applyView() {
+    setLock(wantLock());
+    applyTransform();
+    syncTiles();   // 可视范围变了：创建新进入视野的瓦片，回收远离的瓦片
+  }
+  /* ───────── 惯性平移：方向锁定 + 松手后滑行（可开关）─────────
+     开启后由脚本接管滚动（锁定模式）：拖动时先判定主方向并锁定，只沿该方向移动；
+     松手时按松手前的速度继续滑行，逐渐衰减，碰到画板边界即停。 */
+  function vtPush() {
+    var a = wb._vt || (wb._vt = []), t = performance.now();
+    a.push({ t: t, x: view.tx, y: view.ty });
+    while (a.length > 2 && t - a[0].t > 120) a.shift();
+  }
+  function vtVelocity() {
+    var a = wb._vt || [];
+    if (a.length < 2) return null;
+    var f = a[0], l = a[a.length - 1], dt = (l.t - f.t) / 1000;
+    if (dt < 0.01 || performance.now() - l.t > 80) return null;   // 停住再松手：不滑行
+    return { vx: (l.x - f.x) / dt, vy: (l.y - f.y) / dt };
+  }
+  function stopFling() {
+    wb._homeTok = (wb._homeTok || 0) + 1;   // 用户有新的操作：之前排队的“归位确认”作废
+    if (wb._fl) { cancelAnimationFrame(wb._fl.raf); wb._fl = null; }
+  }
+  function startFling(v, axis) {
+    stopFling();
+    if (!v) return;
+    var vx = clamp(v.vx, -4000, 4000), vy = clamp(v.vy, -4000, 4000);
+    if (axis === 'x') vy = 0; else if (axis === 'y') vx = 0;
+    if (Math.abs(vx) < 80 && Math.abs(vy) < 80) return;
+    var fl = wb._fl = { vx: vx, vy: vy, t: performance.now(), raf: 0 };
+    function step(now) {
+      if (wb._fl !== fl) return;
+      var dt = Math.min(0.05, Math.max(0.001, (now - fl.t) / 1000));
+      fl.t = now;
+      var r = panLimits();
+      var nx = view.tx + fl.vx * dt, ny = view.ty + fl.vy * dt;
+      var cx = clamp(nx, r.xmin, r.xmax), cy = clamp(ny, r.ymin, r.ymax);
+      if (cx !== nx) fl.vx = 0;   // 碰到边界该方向立即停止
+      if (cy !== ny) fl.vy = 0;
+      view.tx = cx; view.ty = cy;
+      applyView();
+      updateBars();
+      var f = Math.exp(-dt / 0.35);   // 速度衰减的时间常数 0.35 秒
+      fl.vx *= f; fl.vy *= f;
+      if (Math.abs(fl.vx) < 25 && Math.abs(fl.vy) < 25) { wb._fl = null; return; }
+      fl.raf = requestAnimationFrame(step);
+    }
+    fl.raf = requestAnimationFrame(step);
+  }
+  // 卡片归位：回到页面刚显示时的初始位置（页面左上角的初始屏幕区域）。
+  // 要点：不管当前是不是锁定模式，都把页面的系统滚动量清零；
+  // 外部滚动（例如 Anki 显示答案时自动滚到答案处）和避让引起的布局变化可能在稍后才发生，
+  // 所以归位后短时间内（若用户没有再操作）再确认几次，并暂时忽略“滚动折算”，否则它们会把位置又带偏。
+  function goHome() {
+    stopFling();
+    if (wb._scr) { cancelAnimationFrame(wb._scr); wb._scr = 0; }
+    wb._noFold = performance.now() + 2000;
+    var tok = wb._homeTok;
+    function place() {
+      view.s = 1; view.tx = 0; view.ty = 0;
+      applyView();
+      zeroScroll();
+      wb._resid = scrollOffset();
+      // 视觉视口被原生滚动时（安卓 WebView），屏幕位置 = 页面位置 + 平移 − 视觉视口偏移，
+      // 所以平移取成“等于偏移”，内容就回到页面自然位置；PC 上偏移为 0，等于不补偿。
+      var vo = vvOff();
+      view.tx = vo.x; view.ty = vo.y;
+      applyTransform();
+      applyView();
+      wb._vvC = vvOff();   // 此刻的视觉视口偏移已经被平移补偿
+      updateBars();
+    }
+    zeroInner();   // 带着滚动量的任何元素（不限于页面主滚动容器）先清零
+    // 第 1 步：先瞬间滚到右下极限，让页面按极限位置完整渲染并刷新各项测量（画板范围、瓦片、滚动条），
+    //          只停留约 2 帧（30ms 左右），视觉上只是轻微一闪。
+    applyView();
+    var L = panLimits();
+    view.tx = L.xmin; view.ty = L.ymin;
+    applyView();
+    updateBars();
+    // 第 2 步：再归位，并持续稳定 1.5 秒（每帧确认，对抗晚到的外部滚动 / 动画）
+    requestAnimationFrame(function () {
+      requestAnimationFrame(function () {
+        if (wb._homeTok !== tok) return;
+        place();
+        var t0 = performance.now();
+        (function settle() {
+          if (wb._homeTok !== tok) return;
+          if (performance.now() - t0 > 1500) return;
+          place();
+          requestAnimationFrame(settle);
+        })();
+      });
+    });
+  }
+  /* ───────── 截图：卡片内容 + 笔迹 → PNG ─────────
+     范围 = 能同时覆盖“全部笔迹的真实范围（擦掉的不算）”和“卡片内容”的最小矩形。
+     内容部分：把卡片的 DOM 连同计算样式写进 SVG 的 foreignObject 再画到画布（图片转成内嵌数据）；
+     笔迹部分：按笔画重放到透明画布（橡皮只擦笔迹，不会擦掉内容），最后叠在内容上。
+     保存：1) 浏览器下载 → 2) 同时弹出预览浮层（可缩放、滚动，长按图片 / 分享）。 */
+  function toast(msg, ms) {
+    var ui = wb.ui;
+    if (!ui) return;
+    var t = wb._toast;
+    if (!t) {
+      t = wb._toast = document.createElement('div');
+      t.style.cssText = 'position:fixed;left:50%;bottom:60px;transform:translateX(-50%);max-width:88vw;padding:6px 12px;background:rgba(0,0,0,.82);color:#fff;font:13px/1.4 sans-serif;border-radius:8px;pointer-events:none;z-index:2147483001;';
+      ui.appendChild(t);
+    }
+    t.textContent = msg;
+    t.style.display = 'block';
+    clearTimeout(wb._toastT);
+    wb._toastT = setTimeout(function () { t.style.display = 'none'; }, ms || 3500);
+  }
+  var SHOT_COPY = ['display', 'position', 'float', 'clear', 'box-sizing', 'width', 'height', 'min-width', 'max-width', 'min-height', 'max-height',
+    'margin-top', 'margin-right', 'margin-bottom', 'margin-left', 'padding-top', 'padding-right', 'padding-bottom', 'padding-left',
+    'border-top-width', 'border-right-width', 'border-bottom-width', 'border-left-width',
+    'border-top-style', 'border-right-style', 'border-bottom-style', 'border-left-style',
+    'border-top-color', 'border-right-color', 'border-bottom-color', 'border-left-color', 'border-radius',
+    'border-collapse', 'border-spacing', 'table-layout', 'vertical-align', 'text-align', 'text-indent', 'text-transform',
+    'text-decoration-line', 'text-decoration-style', 'text-decoration-color', 'letter-spacing', 'word-spacing', 'white-space',
+    'word-break', 'overflow-wrap', 'line-height', 'font-family', 'font-size', 'font-style', 'font-weight', 'font-variant',
+    'color', 'background-color', 'background-image', 'background-repeat', 'background-position', 'background-size', 'opacity',
+    'overflow-x', 'overflow-y', 'visibility', 'top', 'left', 'right', 'bottom', 'flex-direction', 'flex-wrap', 'justify-content',
+    'align-items', 'align-self', 'flex-grow', 'flex-shrink', 'flex-basis', 'order', 'list-style-type', 'list-style-position',
+    'object-fit', 'fill', 'stroke', 'stroke-width', 'transform', 'transform-origin'];
+  function blobToDataURL(b) {
+    return new Promise(function (res, rej) {
+      var fr = new FileReader();
+      fr.onload = function () { res(fr.result); };
+      fr.onerror = function () { rej(fr.error); };
+      fr.readAsDataURL(b);
+    });
+  }
+  function urlToDataURL(u) {
+    return fetch(u).then(function (r) { return r.blob(); }).then(blobToDataURL);
+  }
+  // 克隆一个节点并把计算样式写成内联样式；图片收集成待办（转成内嵌数据）
+  function cloneForShot(src, tasks) {
+    if (src.nodeType === 3) return src.cloneNode(false);
+    if (src.nodeType !== 1) return null;
+    var tag = src.tagName.toLowerCase();
+    if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'link' || tag === 'template' || tag === 'canvas') return null;
+    var id = src.id || '';
+    if (id.indexOf('wb-') === 0 && id !== 'wb-answer-spacer') return null;   // 自己的画布层、占位等
+    var dst = src.cloneNode(false), cs = getComputedStyle(src), t = '';
+    for (var i = 0; i < SHOT_COPY.length; i++) {
+      var v = cs.getPropertyValue(SHOT_COPY[i]);
+      if (v) t += SHOT_COPY[i] + ':' + v + ';';
+    }
+    dst.setAttribute('style', t);
+    if (tag === 'img') {
+      var u = src.currentSrc || src.src;
+      dst.removeAttribute('srcset');
+      if (u && u.indexOf('data:') !== 0) {
+        tasks.push(urlToDataURL(u).then(function (d) { dst.setAttribute('src', d); }, function () { dst.removeAttribute('src'); }));
+      }
+    }
+    var bg = cs.getPropertyValue('background-image'), m = bg && /url\(["']?([^"')]+)["']?\)/.exec(bg);
+    if (m && m[1].indexOf('data:') !== 0) {
+      tasks.push(urlToDataURL(m[1]).then(function (d) { dst.style.backgroundImage = 'url("' + d + '")'; }, function () { dst.style.backgroundImage = 'none'; }));
+    }
+    for (var c = src.firstChild; c; c = c.nextSibling) {
+      var cc = cloneForShot(c, tasks);
+      if (cc) dst.appendChild(cc);
+    }
+    return dst;
+  }
+  // 样式表里的 url()（字体、背景图）转成内嵌数据：SVG 图片里不能再去请求外部资源
+  async function inlineCssUrls(text, base) {
+    var re = /url\(\s*(["']?)([^"')]+)\1\s*\)/g, m, seen = {}, list = [];
+    while ((m = re.exec(text))) {
+      var u = m[2];
+      if (u.indexOf('data:') !== 0 && u.charAt(0) !== '#' && !seen[u]) { seen[u] = 1; list.push(u); }
+    }
+    var map = {};
+    await Promise.all(list.map(function (u) {
+      var abs;
+      try { abs = new URL(u, base).href; } catch (e) { return null; }
+      return urlToDataURL(abs).then(function (d) { map[u] = d; }, function () {});
+    }));
+    return text.replace(re, function (all, q, u) { return map[u] ? 'url("' + map[u] + '")' : all; });
+  }
+  async function collectPageCss() {
+    var parts = [];
+    for (var i = 0; i < document.styleSheets.length; i++) {
+      var sh = document.styleSheets[i], rules, txt = '';
+      try { rules = sh.cssRules; } catch (e) { continue; }   // 跨域样式表读不到，跳过
+      if (!rules) continue;
+      var base = sh.href || document.baseURI;
+      for (var j = 0; j < rules.length; j++) txt += rules[j].cssText + '\n';
+      parts.push(inlineCssUrls(txt, base));
+    }
+    return (await Promise.all(parts)).join('\n');
+  }
+  // 不复制计算样式，只克隆节点（保留 class / id / 内联 style），由页面真实的样式表来决定外观
+  function cloneRaw(src, tasks) {
+    if (src.nodeType !== 1) return src.nodeType === 3 ? src.cloneNode(false) : null;
+    var tag = src.tagName.toLowerCase(), id = src.id || '';
+    if (tag === 'script' || tag === 'noscript' || tag === 'link' || tag === 'canvas') return null;
+    if (id.indexOf('wb-') === 0 && id !== 'wb-answer-spacer') return null;
+    var dst = src.cloneNode(false);
+    if (tag === 'img') {
+      var u = src.currentSrc || src.src;
+      dst.removeAttribute('srcset');
+      if (u && u.indexOf('data:') !== 0) {
+        tasks.push(urlToDataURL(u).then(function (d) { dst.setAttribute('src', d); }, function () { dst.removeAttribute('src'); }));
+      }
+    }
+    for (var c = src.firstChild; c; c = c.nextSibling) {
+      var cc = cloneRaw(c, tasks);
+      if (cc) dst.appendChild(cc);
+    }
+    return dst;
+  }
+  function shotContentRect() {
+    var ex = wb.extender, padB = 0;
+    try { padB = parseFloat(getComputedStyle(card).paddingBottom) || 0; } catch (e) {}
+    var bottom = ex ? ex.offsetTop + padB : card.scrollHeight;
+    var R = { x0: 0, y0: 0, x1: Math.max(card.clientWidth, 1), y1: Math.max(bottom, 1) };
+    // 并上全部可见元素的真实矩形（相对卡片坐标原点；变换对卡片和子元素一样，互相抵消）
+    var r0 = card.getBoundingClientRect();
+    var ox = r0.left + (card.clientLeft || 0), oy = r0.top + (card.clientTop || 0);
+    var all = card.querySelectorAll('*');
+    for (var i = 0; i < all.length; i++) {
+      var el = all[i], id = el.id || '';
+      if (id.indexOf('wb-') === 0 && id !== 'wb-answer-spacer') continue;
+      if (el.closest && el.closest('#wb-layer')) continue;
+      var r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      var l = r.left - ox, t = r.top - oy, rr = r.right - ox, bb = r.bottom - oy;
+      if (l < R.x0) R.x0 = l;
+      if (t < R.y0) R.y0 = t;
+      if (rr > R.x1) R.x1 = rr;
+      if (bb > R.y1) R.y1 = bb;
+    }
+    R.x0 = Math.floor(R.x0); R.y0 = Math.floor(R.y0); R.x1 = Math.ceil(R.x1); R.y1 = Math.ceil(R.y1);
+    return R;
+  }
+  function renderInkCanvas(R, scale) {
+    var c = document.createElement('canvas');
+    c.width = Math.max(1, Math.ceil((R.x1 - R.x0) * scale));
+    c.height = Math.max(1, Math.ceil((R.y1 - R.y0) * scale));
+    var x = c.getContext('2d');
+    x.setTransform(scale, 0, 0, scale, -scale * R.x0, -scale * R.y0);
+    for (var i = 0; i < wb.strokes.length; i++) strokeOn(x, wb.strokes[i]);
+    return c;
+  }
+  // 笔迹的真实范围：按像素扫描（擦掉的不算），而不是笔画点的包围盒
+  function exactInkRect() {
+    var ib = inkBounds();
+    if (!ib) return null;
+    var R = { x0: Math.floor(ib.x0), y0: Math.floor(ib.y0), x1: Math.ceil(ib.x1), y1: Math.ceil(ib.y1) };
+    var k = 0.5;
+    while ((R.x1 - R.x0) * k * (R.y1 - R.y0) * k > 4000000 && k > 0.1) k *= 0.75;
+    var c = renderInkCanvas(R, k), x = c.getContext('2d'), d;
+    try { d = x.getImageData(0, 0, c.width, c.height).data; } catch (e) { return R; }
+    var minX = c.width, minY = c.height, maxX = -1, maxY = -1;
+    for (var y = 0; y < c.height; y++) {
+      for (var xx = 0; xx < c.width; xx++) {
+        if (d[(y * c.width + xx) * 4 + 3] > 16) {
+          if (xx < minX) minX = xx; if (xx > maxX) maxX = xx;
+          if (y < minY) minY = y; if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (maxX < 0) return null;   // 笔迹全被擦掉了
+    return { x0: R.x0 + Math.floor(minX / k) - 2, y0: R.y0 + Math.floor(minY / k) - 2,
+             x1: R.x0 + Math.ceil((maxX + 1) / k) + 2, y1: R.y0 + Math.ceil((maxY + 1) / k) + 2 };
+  }
+  async function renderShot() {
+    var C = shotContentRect(), I = exactInkRect();
+    var R = I ? { x0: Math.min(C.x0, I.x0), y0: Math.min(C.y0, I.y0), x1: Math.max(C.x1, I.x1), y1: Math.max(C.y1, I.y1) } : C;
+    var W = Math.ceil(R.x1 - R.x0), H = Math.ceil(R.y1 - R.y0);
+    // 渲染时多留一截高度：克隆出来的内容排版可能比页面里略高（字体差异等），之后再裁掉底部空白，避免内容被削掉
+    var Hr = H + Math.max(300, Math.ceil(H * 0.6));
+    var want = Math.min(3, Math.max(2, Math.ceil(window.devicePixelRatio || 1)));   // 整数倍：2 或 3
+    var scale = Math.min(want, Math.sqrt(40000000 / (W * Hr)), 16000 / Math.max(W, Hr));
+    scale = scale >= 1 ? Math.floor(scale) : Math.max(0.2, scale);   // 超长图受像素上限限制时才会降到 1 倍或更低
+    var full = document.createElement('canvas');
+    full.width = Math.ceil(W * scale);
+    full.height = Math.ceil(Hr * scale);
+    var x = full.getContext('2d');
+    var bgc = 'rgb(255,255,255)';
+    try {
+      var b1 = getComputedStyle(document.body).backgroundColor, b2 = getComputedStyle(document.documentElement).backgroundColor;
+      var ok = function (c) { return c && c !== 'transparent' && c !== 'rgba(0, 0, 0, 0)'; };
+      bgc = ok(b1) ? b1 : (ok(b2) ? b2 : bgc);
+    } catch (e) {}
+    x.fillStyle = bgc;
+    x.fillRect(0, 0, full.width, full.height);
+    var bgPix = x.getImageData(0, 0, 1, 1).data;   // 背景色的实际像素值，用来裁掉底部空白
+    // 内容：页面真实样式表 + 克隆的节点 → SVG foreignObject → 画布
+    var css = '', tasks = [];
+    try { css = await collectPageCss(); } catch (e) { css = ''; }
+    var cs = getComputedStyle(card);
+    var rootEl = document.createElement('div');
+    rootEl.setAttribute('style', 'position:relative;overflow:hidden;width:' + W + 'px;height:' + Hr + 'px;text-rendering:geometricPrecision;-webkit-font-smoothing:antialiased;');
+    var holder;
+    if (css) {
+      var st = document.createElement('style');
+      st.textContent = css;
+      rootEl.appendChild(st);
+      holder = document.createElement(card.tagName.toLowerCase());   // 和卡片同标签、同 class / id，页面样式表里的 body.card 之类选择器才会命中
+      holder.className = card.className || '';
+      if (card.id) holder.id = card.id;
+      holder.setAttribute('style', 'position:absolute;margin:0;box-sizing:border-box;height:auto;min-height:0;overflow:visible;transform:none;' +
+        'left:' + (-R.x0) + 'px;top:' + (-R.y0) + 'px;width:' + (card.clientWidth + parseFloat(cs.borderLeftWidth || 0) + parseFloat(cs.borderRightWidth || 0)) + 'px;');
+    } else {
+      // 读不到样式表时退回“复制计算样式”的老办法
+      holder = document.createElement('div');
+      holder.setAttribute('style', 'position:absolute;left:' + (-R.x0) + 'px;top:' + (-R.y0) + 'px;box-sizing:border-box;width:' + card.clientWidth + 'px;' +
+        'padding:' + cs.paddingTop + ' ' + cs.paddingRight + ' ' + cs.paddingBottom + ' ' + cs.paddingLeft + ';' +
+        'font-family:' + cs.fontFamily + ';font-size:' + cs.fontSize + ';line-height:' + cs.lineHeight + ';color:' + cs.color + ';text-align:' + cs.textAlign + ';');
+    }
+    for (var c = card.firstChild; c; c = c.nextSibling) {
+      var cc = css ? cloneRaw(c, tasks) : cloneForShot(c, tasks);
+      if (cc) holder.appendChild(cc);
+    }
+    rootEl.appendChild(holder);
+    await Promise.all(tasks);
+    var xhtml = new XMLSerializer().serializeToString(rootEl);
+    var svg = '<svg xmlns="http://www.w3.org/2000/svg" width="' + full.width + '" height="' + full.height + '" viewBox="0 0 ' + W + ' ' + Hr + '">' +
+      '<foreignObject x="0" y="0" width="' + W + '" height="' + Hr + '">' + xhtml + '</foreignObject></svg>';
+    var img = new Image();
+    await new Promise(function (res, rej) {
+      img.onload = res;
+      img.onerror = function () { rej(new Error('内容渲染失败')); };
+      img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+    });
+    x.drawImage(img, 0, 0, full.width, full.height);
+    // 裁掉底部空白：从下往上找到最后一行与背景色不同的像素
+    var bottom = 0, BAND = 32, y1 = full.height;
+    outer: while (y1 > 0) {
+      var y0 = Math.max(0, y1 - BAND), d;
+      try { d = x.getImageData(0, y0, full.width, y1 - y0).data; } catch (e) { bottom = full.height; break; }
+      for (var row = y1 - y0 - 1; row >= 0; row--) {
+        var base = row * full.width * 4;
+        for (var xx = 0; xx < full.width; xx++) {
+          var o = base + xx * 4;
+          if (Math.abs(d[o] - bgPix[0]) > 6 || Math.abs(d[o + 1] - bgPix[1]) > 6 || Math.abs(d[o + 2] - bgPix[2]) > 6) { bottom = y0 + row + 1; break outer; }
+        }
+      }
+      y1 = y0;
+    }
+    var inkBottom = I ? Math.ceil((I.y1 - R.y0) * scale) : 0;
+    var finalH = Math.min(full.height, Math.max(bottom + Math.ceil(6 * scale), inkBottom, Math.ceil(C.y1 > 0 ? 1 : 1)));
+    // 笔迹：单独在透明画布上重放（橡皮只擦笔迹），再叠上去
+    if (wb.strokes.length) x.drawImage(renderInkCanvas(R, scale), 0, 0);
+    var out = document.createElement('canvas');
+    out.width = full.width;
+    out.height = Math.max(1, finalH);
+    out.getContext('2d').drawImage(full, 0, 0);
+    return out;
+  }
+  function showPreview(url, name, blob) {
+    var ui = wb.ui;
+    if (!ui) return;
+    if (wb._pv) { wb._pv.remove(); wb._pv = null; }
+    var dpr = window.devicePixelRatio || 1;
+    var o = wb._pv = document.createElement('div');
+    o.style.cssText = 'position:fixed;left:0;top:0;right:0;bottom:0;background:rgba(0,0,0,.9);z-index:2147483002;display:flex;flex-direction:column;pointer-events:auto;';
+    var bar = document.createElement('div');
+    bar.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;padding:6px 8px;align-items:center;justify-content:center;background:rgba(0,0,0,.6);';
+    // 滚动区：自己是滚动容器，系统滚动和 touch-action 都只在它内部起作用，不受页面锁定影响
+    var sc = document.createElement('div');
+    sc.style.cssText = 'flex:1;overflow:auto;touch-action:pan-x pan-y;-webkit-overflow-scrolling:touch;text-align:center;';
+    var im = document.createElement('img');
+    im.src = url;
+    im.style.cssText = 'display:block;margin:0 auto;background:#fff;max-width:none;';
+    sc.appendChild(im);
+    var cur = 0, fitW = 0, natW = 0;
+    function setW(w, cx, cy) {   // 设置图片显示宽度；(cx,cy) 为滚动区内要保持不动的点
+      w = Math.max(fitW * 0.4, Math.min(w, natW * 6));
+      var oldW = im.clientWidth || w, fx = (sc.scrollLeft + cx) / oldW, fy = (sc.scrollTop + cy) / (im.clientHeight || 1);
+      cur = w;
+      im.style.width = w + 'px';
+      var ratio = w / oldW;
+      sc.scrollLeft = fx * w - cx;
+      sc.scrollTop = fy * (im.clientHeight) - cy;
+      lbl.textContent = Math.round(w / fitW * 100) + '%';
+    }
+    function btn(txt, fn) {
+      var b = document.createElement('button');
+      b.textContent = txt;
+      b.style.cssText = 'padding:7px 12px;font-size:14px;border-radius:8px;border:0;background:#fff;color:#111;';
+      b.addEventListener('click', fn);
+      bar.appendChild(b);
+      return b;
+    }
+    btn('关闭', function () { o.remove(); wb._pv = null; try { URL.revokeObjectURL(url); } catch (e) {} });
+    btn('－', function () { setW(cur / 1.25, sc.clientWidth / 2, sc.clientHeight / 2); });
+    btn('＋', function () { setW(cur * 1.25, sc.clientWidth / 2, sc.clientHeight / 2); });
+    btn('适应宽度', function () { setW(fitW, 0, 0); sc.scrollTop = 0; });
+    btn('原始大小', function () { setW(natW, sc.clientWidth / 2, sc.clientHeight / 2); });
+    var lbl = document.createElement('span');
+    lbl.style.cssText = 'color:#ddd;font:13px sans-serif;min-width:44px;text-align:center;';
+    bar.appendChild(lbl);
+    if (navigator.canShare && navigator.share) {
+      try {
+        var f = new File([blob], name, { type: 'image/png' });
+        if (navigator.canShare({ files: [f] })) btn('分享 / 保存到…', function () { navigator.share({ files: [f] }).catch(function () {}); });
+      } catch (e) {}
+    }
+    im.addEventListener('load', function () {
+      fitW = sc.clientWidth;
+      natW = Math.max(fitW, im.naturalWidth / dpr);   // 原始大小：图片像素与屏幕物理像素一一对应，最清晰
+      im.style.width = fitW + 'px';
+      cur = fitW;
+      lbl.textContent = '100%';
+    });
+    // 双指捏合缩放
+    var pin = null;
+    function dist(e) { var a = e.touches[0], b = e.touches[1]; return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY); }
+    function mid(e) {
+      var r = sc.getBoundingClientRect(), a = e.touches[0], b = e.touches[1];
+      return { x: (a.clientX + b.clientX) / 2 - r.left, y: (a.clientY + b.clientY) / 2 - r.top };
+    }
+    sc.addEventListener('touchstart', function (e) {
+      if (e.touches.length === 2) pin = { d: dist(e), w: cur };
+    }, { passive: true });
+    sc.addEventListener('touchmove', function (e) {
+      if (pin && e.touches.length === 2) {
+        if (e.cancelable) e.preventDefault();
+        var m = mid(e);
+        setW(pin.w * dist(e) / pin.d, m.x, m.y);
+      }
+    }, { passive: false });
+    sc.addEventListener('touchend', function (e) { if (e.touches.length < 2) pin = null; }, { passive: true });
+    // 电脑：Ctrl + 滚轮缩放，普通滚轮滚动
+    sc.addEventListener('wheel', function (e) {
+      if (!e.ctrlKey) return;
+      e.preventDefault();
+      var r = sc.getBoundingClientRect();
+      setW(cur * (e.deltaY < 0 ? 1.15 : 1 / 1.15), e.clientX - r.left, e.clientY - r.top);
+    }, { passive: false });
+    o.appendChild(bar);
+    o.appendChild(sc);
+    ui.appendChild(o);
+  }
+  async function saveBlob(blob, name) {
+    var url = URL.createObjectURL(blob);
+    try {
+      var a = document.createElement('a');
+      a.href = url; a.download = name; a.style.display = 'none';
+      document.body.appendChild(a); a.click(); a.remove();
+    } catch (e) {}
+    showPreview(url, name, blob);   // 下载不一定生效（取决于环境），所以同时给出预览浮层
+    toast('截图已生成：' + name, 4500);
+  }
+  async function takeShot() {
+    if (wb._shotBusy) return;
+    wb._shotBusy = true;
+    toast('正在生成截图…', 20000);
+    try {
+      var cv = await renderShot();
+      var blob = await new Promise(function (res) { cv.toBlob(res, 'image/png'); });
+      if (!blob) throw new Error('无法生成图片');
+      var d = new Date(), z = function (n) { return (n < 10 ? '0' : '') + n; };
+      var name = 'anki-' + d.getFullYear() + z(d.getMonth() + 1) + z(d.getDate()) + '-' + z(d.getHours()) + z(d.getMinutes()) + z(d.getSeconds()) + '.png';
+      await saveBlob(blob, name);
+    } catch (e) {
+      toast('截图失败：' + ((e && e.message) || e), 6000);
+    }
+    wb._shotBusy = false;
+  }
+
+  // 吸附图标上平行于吸附边拖动：卡片归位到初始位置（震动提醒）
+  function homeGesture() {
+    goHome();
+    try { if (navigator.vibrate) navigator.vibrate([18, 40, 18]); } catch (e) {}
+  }
+
+  // 平移范围：保证视口始终落在画板之内（矩形，两个方向相互独立，没有凹角）
+  function panLimits() {
+    var sc = Math.max(1, view.s), B = boardRectD(wb.bk || 1), ox = wb.cl0 || 0, oy = wb.ct0 || 0;
+    var r = {
+      xmin: VW() - ox - sc * (B.x1 - ox), xmax: -ox + sc * (ox - B.x0),
+      ymin: VH() - oy - sc * (B.y1 - oy), ymax: -oy + sc * (oy - B.y0)
+    };
+    var vo = vvOff();
+    r.xmin += vo.x; r.xmax += vo.x; r.ymin += vo.y; r.ymax += vo.y;
+    if (r.xmin > r.xmax) r.xmin = r.xmax;
+    if (r.ymin > r.ymax) r.ymin = r.ymax;
+    return r;
+  }
+  function clampView() {
+    if (view.s < 1) view.s = 1;
+    var r = panLimits();
+    view.tx = clamp(view.tx, r.xmin, r.xmax);
+    view.ty = clamp(view.ty, r.ymin, r.ymax);
+  }
+
+  // 占位元素现在只是“内容底部”的标记（高度 0），用它的位置测量内容高度
+  function syncExtender() {
+    var ex = wb.extender;
+    if (ex && ex.parentNode !== card) card.appendChild(ex);
+  }
+  // 测量：卡片原点在页面中的位置、初始屏幕区域尺寸（宽 = 可视宽度；高 = 可视高度与内容高度中较大者）
+  function measureBase() {
+    // 卡片原点位置只在“无变换且未锁定”时重新测量并量化；锁定/平移期间沿用缓存值，
+    // 避免被变换的舍入误差带偏，进而引起画布尺寸来回变化
+    var ident = !wb._lk && view.s <= 1.0001 && Math.abs(view.tx) < 0.5 && Math.abs(view.ty) < 0.5;
+    if (ident || !wb._measured) {
+      var so = scrollOffset(), sx = so.x, sy = so.y;
+      var r = card.getBoundingClientRect();
+      wb.cl0 = Math.max(0, Math.round((r.left + sx - (view.tx || 0)) * 64) / 64);
+      wb.ct0 = Math.max(0, Math.round((r.top + sy - (view.ty || 0)) * 64) / 64);
+      wb._measured = true;
+    }
+    var ex = wb.extender, padB = 0;
+    try { padB = parseFloat(getComputedStyle(card).paddingBottom) || 0; } catch (e) {}
+    var bottom = ex ? (wb.ct0 + ex.offsetTop + padB) : (wb.ct0 + Math.max(card.scrollHeight || 0, card.clientHeight || 0));
+    wb.W0 = Math.max(1, VW());
+    wb.H0 = Math.max(1, VH(), Math.ceil(bottom - 0.002));
+  }
+  function boardContains(k, ink) {
+    var b = boardCardRect(k), M = GROW_MARGIN;
+    return ink.x0 - M >= b.x0 && ink.x1 + M <= b.x0 + b.w && ink.y0 - M >= b.y0 && ink.y1 + M <= b.y0 + b.h;
+  }
+  function applyBoard() {
+    var b = boardCardRect(wb.bk || 1);
+    wb.bxc = b.x0; wb.byc = b.y0; wb.bw = b.w; wb.bh = b.h;
+    var key = b.x0 + ',' + b.y0 + ',' + b.w + ',' + b.h;
+    if (wb.layer && wb._bgeo !== key) {   // 几何没变就不动样式，避免无谓的样式失效
+      wb._bgeo = key;
+      var L = wb.layer.style, I = wb.inner.style;
+      L.left = b.x0 + 'px'; L.top = b.y0 + 'px'; L.width = b.w + 'px'; L.height = b.h + 'px';
+      I.left = (-b.x0) + 'px'; I.top = (-b.y0) + 'px';
+    }
+    applyView();      // 倍数变化可能进入/退出锁定模式
+    updateBars();
+    syncTiles(true);
+  }
+  function layoutBoard() {
+    if (wb.gesturing) return;
+    measureBase();
+    var km = kMax();
+    if ((wb.bk || 1) > km) wb.bk = km;
+    var ink = inkBounds();   // 保证画板盖住所有已有笔迹（含边距）
+    while (ink && wb.bk < km && !boardContains(wb.bk, ink)) wb.bk++;
+    applyBoard();
+  }
+  // 笔迹接近画板任一边缘 → 统一放大一档（长宽同比例），不再区分方向
+  function growIfNeeded(pos) {
+    var k = wb.bk || 1;
+    if (k >= kMax()) return;
+    var b = boardCardRect(k), M = GROW_MARGIN;
+    if (pos.x > b.x0 + M && pos.x < b.x0 + b.w - M && pos.y > b.y0 + M && pos.y < b.y0 + b.h - M) return;
+    wb.bk = k + 1;
+    applyBoard();
+    requestAnimationFrame(refitToolbar);
+  }
+
+  /* ───────── 滚动条（锁定模式下显示）：横向在底部，纵向在右侧 ───────── */
+  function barUpdate(bar, th, axis, span, pos, vsize) {
+    if (!bar || !th) return;
+    if (span < 4) { bar.style.display = 'none'; return; }
+    bar.style.display = 'block';
+    var track = Math.max(1, axis === 'x' ? bar.clientWidth : bar.clientHeight);
+    var thumb = Math.max(28, Math.min(track, track * vsize / (vsize + span)));
+    var frac = clamp(pos / span, 0, 1);
+    if (axis === 'x') { th.style.width = thumb + 'px'; th.style.left = (frac * (track - thumb)) + 'px'; }
+    else { th.style.height = thumb + 'px'; th.style.top = (frac * (track - thumb)) + 'px'; }
+  }
+  function updateBars() {
+    applyCardTouch();
+    var r = panLimits(), on = !!wb._lk && !wb.paused;
+    barUpdate(wb.hbar, wb.hthumb, 'x', on ? r.xmax - r.xmin : 0, r.xmax - view.tx, VW());
+    barUpdate(wb.vbar, wb.vthumb, 'y', on ? r.ymax - r.ymin : 0, r.ymax - view.ty, VH());
+  }
+  function bindBar(bar, th, axis) {
+    var d = null;
+    function limits() {
+      var r = panLimits();
+      return axis === 'x' ? { lo: r.xmin, hi: r.xmax } : { lo: r.ymin, hi: r.ymax };
+    }
+    function setV(v) { if (axis === 'x') view.tx = v; else view.ty = v; applyView(); updateBars(); }
+    bar.addEventListener('pointerdown', function (e) {
+      stopFling();
+      var L = limits(), span = L.hi - L.lo;
+      if (span < 4) return;
+      var vert = axis === 'y';
+      var track = Math.max(1, vert ? bar.clientHeight : bar.clientWidth);
+      var thumb = vert ? th.offsetHeight : th.offsetWidth;
+      var br = bar.getBoundingClientRect(), tr = th.getBoundingClientRect();
+      var c = vert ? e.clientY : e.clientX;
+      if (c < (vert ? tr.top : tr.left) || c > (vert ? tr.bottom : tr.right)) {   // 点击轨道：滑块中心移到点击处
+        var rel = (c - (vert ? br.top : br.left) - thumb / 2) / Math.max(1, track - thumb);
+        setV(clamp(L.hi - clamp(rel, 0, 1) * span, L.lo, L.hi));
+      }
+      d = { id: e.pointerId, c: c, v0: vert ? view.ty : view.tx, k: span / Math.max(1, track - thumb), lo: L.lo, hi: L.hi };
+      if (e.cancelable) e.preventDefault();
+    });
+    window.addEventListener('pointermove', function (e) {
+      if (!d || e.pointerId !== d.id) return;
+      var c = axis === 'y' ? e.clientY : e.clientX;
+      setV(clamp(d.v0 - (c - d.c) * d.k, d.lo, d.hi));
+      if (e.cancelable) e.preventDefault();
+    }, { capture: true, passive: false });
+    function up(e) { if (d && e.pointerId === d.id) d = null; }
+    window.addEventListener('pointerup', up, { capture: true });
+    window.addEventListener('pointercancel', up, { capture: true });
+  }
+
+  // 屏幕坐标 → 卡片坐标（无缩放，1:1）
+  function getPos(e) {
+    var r = card.getBoundingClientRect();
+    return { x: e.clientX - r.left - (card.clientLeft || 0), y: e.clientY - r.top - (card.clientTop || 0) };
+  }
+  function inCanvas(e) {
+    var vo = vvOff(), cx = e.clientX - vo.x, cy = e.clientY - vo.y;
+    return cx >= 0 && cy >= 0 && cx <= VW() && cy <= VH();
+  }
+  function isUI(el) {
+    return el && el.closest &&
+      !!el.closest('button, a, input, select, textarea, audio, video, #wb-ui, #wb-toolbar, #wb-panel, #wb-peek, #wb-hbar, #wb-vbar, .replay-button, .hint');
+  }
+
+  function segW(s, pr) { return s.p ? s.w * (0.5 + pr) : s.w; }
+
+  /* ───────── 瓦片画布 ───────── */
+  var TILE = 256, TPAD = 2;   // 瓦片边长（CSS px）、四周多画 2px 重叠，避免拼缝
+  function strokeBB(s) {
+    var m = wb._bb || (wb._bb = (typeof WeakMap !== 'undefined') ? new WeakMap() : null);
+    var b = m && m.get(s);
+    if (b && b.n === s.a.length) return b;   // 笔画还在书写时点数会增加，缓存按点数校验
+    var a = s.a, half = (s.t === 'eraser' ? s.w : (s.p ? s.w * 1.5 : s.w)) / 2 + 1;
+    var x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (var i = 0; i < a.length; i++) {
+      var x = a[i][0], y = a[i][1];
+      if (x < x0) x0 = x; if (x > x1) x1 = x;
+      if (y < y0) y0 = y; if (y > y1) y1 = y;
+    }
+    b = { x0: x0 - half, y0: y0 - half, x1: x1 + half, y1: y1 + half, n: a.length };
+    if (m) m.set(s, b);
+    return b;
+  }
+  function tileRange(bb) {
+    return { i0: Math.floor((bb.x0 - TPAD) / TILE), i1: Math.floor((bb.x1 + TPAD) / TILE),
+             j0: Math.floor((bb.y0 - TPAD) / TILE), j1: Math.floor((bb.y1 + TPAD) / TILE) };
+  }
+  function tileXf(t) {
+    var d = wb.dpr || 1;
+    t.x.setTransform(d, 0, 0, d, -d * (t.i * TILE - TPAD), -d * (t.j * TILE - TPAD));
+  }
+  /* 笔画几何（实时绘制与整条重放完全一致）：
+     设采样点 P0..Pn-1，相邻点中点为 M(k,k+1)。
+     头段 P0→M01（直线）；中间段 M(k-1,k)→M(k,k+1)，以 Pk 为控制点的二次曲线；尾段 M(n-2,n-1)→Pn-1（直线）。
+     这样曲线光滑地穿过每个中点，折角处自动圆滑；线宽取相邻两点压感的平均，在中点处连续，不会出现一节一节的粗细跳变。 */
+  function mid2(p, q) { return [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2]; }
+  function setStyle(x, s) {
+    if (s.t === 'eraser') {
+      x.globalCompositeOperation = 'destination-out';
+      x.strokeStyle = '#000';
+    } else {
+      x.globalCompositeOperation = 'source-over';
+      x.strokeStyle = s.c || '#111';
+    }
+    x.lineCap = 'round';
+    x.lineJoin = 'round';
+  }
+  // 画一小段：A → B，控制点 C，两端线宽 wA、wB
+  function curveOn(x, s, A, C, B, wA, wB) {
+    if (s.t === 'eraser' || !s.p) {          // 等宽：一次 stroke 一条曲线
+      x.lineWidth = s.w;
+      x.beginPath();
+      x.moveTo(A[0], A[1]);
+      x.quadraticCurveTo(C[0], C[1], B[0], B[1]);
+      x.stroke();
+      return;
+    }
+    var N = 3, px = A[0], py = A[1], pw = wA;   // 压感：把曲线分成 3 小段，线宽线性渐变
+    for (var i = 1; i <= N; i++) {
+      var t = i / N, u = 1 - t;
+      var qx = u * u * A[0] + 2 * u * t * C[0] + t * t * B[0];
+      var qy = u * u * A[1] + 2 * u * t * C[1] + t * t * B[1];
+      var w = wA + (wB - wA) * t;
+      x.lineWidth = (pw + w) / 2;
+      x.beginPath();
+      x.moveTo(px, py);
+      x.lineTo(qx, qy);
+      x.stroke();
+      px = qx; py = qy; pw = w;
+    }
+  }
+  // 第 i 段的三要素：[A, C, B, wA, wB]；i=0 头段，i=1..n-2 中间段，i=n-1 尾段
+  function segParts(s, i) {
+    var a = s.a, n = a.length;
+    if (i === 0) {
+      var m = mid2(a[0], a[1]);
+      return [a, a[0], a[0], m, segW(s, a[0][2]), segW(s, (a[0][2] + a[1][2]) / 2)];
+    }
+    if (i === n - 1) {
+      var m2 = mid2(a[n - 2], a[n - 1]);
+      return [a, m2, a[n - 1], a[n - 1], segW(s, (a[n - 2][2] + a[n - 1][2]) / 2), segW(s, a[n - 1][2])];
+    }
+    return [a, mid2(a[i - 1], a[i]), a[i], mid2(a[i], a[i + 1]),
+            segW(s, (a[i - 1][2] + a[i][2]) / 2), segW(s, (a[i][2] + a[i + 1][2]) / 2)];
+  }
+  function drawPart(x, s, pt) { curveOn(x, s, pt[1], pt[2], pt[3], pt[4], pt[5]); }
+
+  // 把整条笔画画到上下文 x（变换由调用者设好）；live=true 表示笔画还在书写，尾段先不画
+  function strokeOn(x, s, live) {
+    var a = s.a, n = a ? a.length : 0;
+    if (!n) return;
+    setStyle(x, s);
+    if (n === 1) {                       // 单点：一个圆点
+      x.lineWidth = s.p ? segW(s, a[0][2]) : s.w;
+      x.beginPath();
+      x.moveTo(a[0][0], a[0][1]);
+      x.lineTo(a[0][0] + 0.01, a[0][1] + 0.01);
+      x.stroke();
+    } else {
+      var last = live ? n - 2 : n - 1;
+      for (var i = 0; i <= last; i++) drawPart(x, s, segParts(s, i));
+    }
+    x.globalCompositeOperation = 'source-over';
+  }
+  function segOn(x, s, p0, p1) {
+    if (s.t === 'eraser') {
+      x.globalCompositeOperation = 'destination-out';
+      x.strokeStyle = '#000';
+      x.lineWidth = s.w;
+    } else {
+      x.globalCompositeOperation = 'source-over';
+      x.strokeStyle = s.c || '#111';
+      x.lineWidth = (segW(s, p0[2]) + segW(s, p1[2])) / 2;
+    }
+    x.lineCap = 'round';
+    x.lineJoin = 'round';
+    x.beginPath();
+    x.moveTo(p0[0], p0[1]);
+    x.lineTo(p1[0], p1[1]);
+    x.stroke();
+    x.globalCompositeOperation = 'source-over';
+  }
+  // 重画一块瓦片：清空后按顺序重放所有与它相交的笔画（含橡皮）
+  function paintTile(t) {
+    var c = t.c, x = t.x;
+    x.setTransform(1, 0, 0, 1, 0, 0);
+    x.clearRect(0, 0, c.width, c.height);
+    tileXf(t);
+    var x0 = t.i * TILE - TPAD, y0 = t.j * TILE - TPAD, x1 = x0 + TILE + 2 * TPAD, y1 = y0 + TILE + 2 * TPAD;
+    var all = wb.strokes;
+    for (var i = 0; i <= all.length; i++) {
+      var s = (i < all.length) ? all[i] : wb.cur;
+      if (!s || !s.a || !s.a.length) continue;
+      var bb = strokeBB(s);
+      if (bb.x1 < x0 || bb.x0 > x1 || bb.y1 < y0 || bb.y0 > y1) continue;
+      strokeOn(x, s, s === wb.cur);
+    }
+    x.globalCompositeOperation = 'source-over';
+  }
+  function getTile(i, j, create) {
+    var key = i + ',' + j, t = wb.tiles[key];
+    if (t || !create) return t || null;
+    var size = TILE + 2 * TPAD, d = wb.dpr || 1;
+    var c = document.createElement('canvas');
+    c.width = c.height = Math.round(size * d);
+    c.style.cssText = 'position:absolute;pointer-events:none;left:' + (i * TILE - TPAD) + 'px;top:' + (j * TILE - TPAD) +
+                      'px;width:' + size + 'px;height:' + size + 'px;';
+    var x = c.getContext('2d');
+    if (!x) return null;
+    wb.inner.appendChild(c);
+    t = wb.tiles[key] = { c: c, x: x, i: i, j: j };
+    paintTile(t);
+    return t;
+  }
+  function removeTile(key) {
+    var t = wb.tiles[key];
+    if (!t) return;
+    if (t.c.parentNode) t.c.parentNode.removeChild(t.c);
+    t.c.width = t.c.height = 0;   // 立即释放像素内存
+    delete wb.tiles[key];
+  }
+  function clearTiles() {
+    for (var k in wb.tiles) removeTile(k);
+    wb.inkTiles = {};
+    wb._tr = '';
+  }
+  function markInk(s) {
+    if (s.t !== 'pen') return;
+    var R = tileRange(strokeBB(s));
+    for (var j = R.j0; j <= R.j1; j++) for (var i = R.i0; i <= R.i1; i++) wb.inkTiles[i + ',' + j] = true;
+  }
+  function rebuildInkTiles() {
+    wb.inkTiles = {};
+    for (var i = 0; i < wb.strokes.length; i++) markInk(wb.strokes[i]);
+  }
+  // 画整条笔画（落笔第一点）/ 画一小段（运笔）：只画到相关的瓦片；橡皮不会新建瓦片（没有像素可擦）
+  function drawStroke(s) {
+    var R = tileRange(strokeBB(s)), pen = s.t !== 'eraser';
+    for (var j = R.j0; j <= R.j1; j++) for (var i = R.i0; i <= R.i1; i++) {
+      var key = i + ',' + j, existed = !!wb.tiles[key];
+      var t = getTile(i, j, pen);
+      if (!t) continue;
+      if (pen) wb.inkTiles[key] = true;
+      if (existed) { tileXf(t); strokeOn(t.x, s); }   // 新建的瓦片在创建时已经包含这条笔画
+    }
+  }
+  function drawSeg(s, p0, p1) {
+    var half = (s.t === 'eraser' ? s.w : Math.max(segW(s, p0[2]), segW(s, p1[2]))) / 2 + 1;
+    var R = tileRange({ x0: Math.min(p0[0], p1[0]) - half, x1: Math.max(p0[0], p1[0]) + half,
+                        y0: Math.min(p0[1], p1[1]) - half, y1: Math.max(p0[1], p1[1]) + half });
+    var pen = s.t !== 'eraser';
+    for (var j = R.j0; j <= R.j1; j++) for (var i = R.i0; i <= R.i1; i++) {
+      var key = i + ',' + j, existed = !!wb.tiles[key];
+      var t = getTile(i, j, pen);
+      if (!t) continue;
+      if (pen) wb.inkTiles[key] = true;
+      if (existed) { tileXf(t); segOn(t.x, s, p0, p1); }
+    }
+  }
+  // 把一段（含两端线宽）画到相关瓦片：tilesFor 为 true 时新建瓦片（钢笔），橡皮只画到已有瓦片
+  function drawPartTiles(s, pt, always) {
+    var A = pt[1], C = pt[2], B = pt[3];
+    var half = (s.t === 'eraser' ? s.w : Math.max(pt[4], pt[5])) / 2 + 1;
+    var R = tileRange({ x0: Math.min(A[0], C[0], B[0]) - half, x1: Math.max(A[0], C[0], B[0]) + half,
+                        y0: Math.min(A[1], C[1], B[1]) - half, y1: Math.max(A[1], C[1], B[1]) + half });
+    var pen = s.t !== 'eraser';
+    for (var j = R.j0; j <= R.j1; j++) for (var i = R.i0; i <= R.i1; i++) {
+      var key = i + ',' + j, existed = !!wb.tiles[key];
+      var t = getTile(i, j, pen);
+      if (!t) continue;
+      if (pen) wb.inkTiles[key] = true;
+      if (existed || always) { tileXf(t); setStyle(t.x, s); drawPart(t.x, s, pt); t.x.globalCompositeOperation = 'source-over'; }
+    }
+  }
+  // 刚追加了一个采样点：画出因此新完成的那一段（新建的瓦片创建时已包含它）
+  function drawAppend(s) {
+    var n = s.a.length;
+    if (n < 2) return;
+    drawPartTiles(s, segParts(s, n === 2 ? 0 : n - 2), false);
+  }
+  // 抬笔：补画尾段，让墨迹一直画到笔尖最后的位置
+  function drawFinal(s) {
+    var n = s.a.length;
+    if (n < 2) return;
+    drawPartTiles(s, segParts(s, n - 1), true);
+  }
+  // 某个范围内的瓦片需要重画（擦除/撤销/恢复笔画之后）
+  function repaintBB(bb, create) {
+    var R = tileRange(bb);
+    for (var j = R.j0; j <= R.j1; j++) for (var i = R.i0; i <= R.i1; i++) {
+      var existed = !!wb.tiles[i + ',' + j];
+      var t = getTile(i, j, create);
+      if (t && existed) paintTile(t);
+    }
+  }
+  // 按可视范围创建/回收瓦片：可视范围（外加一圈）内有墨迹的瓦片才存在
+  function syncTiles(force) {
+    if (!wb.layer) return;
+    var r = card.getBoundingClientRect();
+    var vo = vvOff();
+    var ox = r.left + (card.clientLeft || 0) - vo.x, oy = r.top + (card.clientTop || 0) - vo.y;
+    var M = TILE, i0 = Math.floor((-ox - M - TPAD) / TILE), i1 = Math.floor((-ox + VW() + M + TPAD) / TILE);
+    var j0 = Math.floor((-oy - M - TPAD) / TILE), j1 = Math.floor((-oy + VH() + M + TPAD) / TILE);
+    var key = i0 + ',' + i1 + ',' + j0 + ',' + j1;
+    if (!force && key === wb._tr) return;
+    wb._tr = key;
+    var k, p;
+    for (k in wb.inkTiles) {
+      if (wb.tiles[k]) continue;
+      p = k.split(',');
+      var ti = +p[0], tj = +p[1];
+      if (ti >= i0 && ti <= i1 && tj >= j0 && tj <= j1) getTile(ti, tj, true);
+    }
+    for (k in wb.tiles) {   // 回收远离可视范围的瓦片（保留 2 圈余量）
+      var t = wb.tiles[k];
+      if (t.i < i0 - 2 || t.i > i1 + 2 || t.j < j0 - 2 || t.j > j1 + 2) removeTile(k);
+    }
+  }
+  function redraw() {
+    for (var k in wb.tiles) paintTile(wb.tiles[k]);
+  }
+
+  function segDist2(px, py, ax, ay, bx, by) {
+    var vx = bx - ax, vy = by - ay;
+    var wx = px - ax, wy = py - ay;
+    var L = vx * vx + vy * vy;
+    var t = L ? (wx * vx + wy * vy) / L : 0;
+    if (t < 0) t = 0; else if (t > 1) t = 1;
+    var dx = px - (ax + t * vx), dy = py - (ay + t * vy);
+    return dx * dx + dy * dy;
+  }
+  function hitStroke(s, x, y, r) {
+    var a = s.a;
+    if (!a || !a.length) return false;
+    var rr = r + (s.p ? s.w * 0.75 : s.w / 2);
+    var r2 = rr * rr;
+    if (a.length === 1) return dist2(x, y, a[0][0], a[0][1]) <= r2;
+    for (var i = 1; i < a.length; i++) {
+      if (segDist2(x, y, a[i - 1][0], a[i - 1][1], a[i][0], a[i][1]) <= r2) return true;
+    }
+    return false;
+  }
+  function eraseStrokeAt(x, y) {
+    for (var i = wb.strokes.length - 1; i >= 0; i--) {
+      var s = wb.strokes[i];
+      if (s.t !== 'pen') continue;
+      if (hitStroke(s, x, y, 12 / (view.s || 1))) {
+        wb.strokes.splice(i, 1);
+        wb.undo.push({ k: 'rm', i: i, s: s });
+        if (wb.undo.length > 80) wb.undo.shift();
+        repaintBB(strokeBB(s), false);
+        saveState();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function doUndo() {
+    var a = wb.undo.pop();
+    if (!a) return;
+    var st = null;
+    if (a.k === 'add') st = wb.strokes.pop();
+    else if (a.k === 'rm') { st = a.s; wb.strokes.splice(Math.min(a.i, wb.strokes.length), 0, st); }
+    if (st) {
+      if (a.k === 'rm') markInk(st);
+      repaintBB(strokeBB(st), a.k === 'rm');
+    }
+    saveState();
+  }
+  function clearAll() {
+    wb.strokes = [];
+    wb.undo = [];
+    clearTiles();
+    saveState();
+  }
+
+  /* ───────── 笔画状态：sessionStorage + localStorage 双写，读取时取较新者 ───────── */
+  // 所有钢笔笔画的边界（卡片坐标，含线宽）；没有笔迹时为 null。不考虑橡皮，仅用于确定画板大小、缩小扫描范围
+  function inkBounds() {
+    var b = null;
+    for (var i = 0; i < wb.strokes.length; i++) {
+      var st = wb.strokes[i];
+      if (st.t !== 'pen' || !st.a || !st.a.length) continue;
+      var q = strokeBB(st);
+      if (!b) b = { x0: q.x0, y0: q.y0, x1: q.x1, y1: q.y1 };
+      else {
+        if (q.x0 < b.x0) b.x0 = q.x0;
+        if (q.y0 < b.y0) b.y0 = q.y0;
+        if (q.x1 > b.x1) b.x1 = q.x1;
+        if (q.y1 > b.y1) b.y1 = q.y1;
+      }
+    }
+    return b;
+  }
+  function lowestInkYCss() { var b = inkBounds(); return b ? b.y1 : 0; }
+  // 每条笔画只序列化一次（笔画写完后不再变化），之后直接复用字符串，避免每笔结束都重新序列化全部笔迹
+  function strokeJSON(st) {
+    var m = wb._sj || (wb._sj = (typeof WeakMap !== 'undefined') ? new WeakMap() : null);
+    var c = m && m.get(st);
+    if (c) return c;
+    c = JSON.stringify(st);
+    if (m) m.set(st, c);
+    return c;
+  }
+  function buildState(withUndo) {
+    var parts = [], i;
+    for (i = 0; i < wb.strokes.length; i++) parts.push(strokeJSON(wb.strokes[i]));
+    var us = [];
+    if (withUndo) {
+      var und = wb.undo.slice(-30);
+      for (i = 0; i < und.length; i++) {
+        var u = und[i];
+        us.push(u.k === 'rm' ? '{"k":"rm","i":' + u.i + ',"s":' + strokeJSON(u.s) + '}' : JSON.stringify(u));
+      }
+    }
+    return '{"ts":' + Date.now() + ',"w":0,"h":0,"d":0,"strokes":[' + parts.join(',') + '],"undo":[' + us.join(',') + ']}';
+  }
+  function saveState() {
+    // sessionStorage 立即写（翻到背面要读它）；localStorage 副本延后合并写入——
+    // 同步磁盘写入是安卓上书写卡顿的主要来源之一
+    var full = buildState(true);
+    if (!writeStore('sessionStorage', KEY, full)) writeStore('sessionStorage', KEY, buildState(false));
+    wb._lsPending = true;
+    clearTimeout(wb._lsTimer);
+    wb._lsTimer = setTimeout(flushLocal, 1000);
+  }
+  function flushLocal() {
+    clearTimeout(wb._lsTimer);
+    if (!wb._lsPending) return;
+    wb._lsPending = false;
+    if (!writeStore('localStorage', KEY, buildState(true))) writeStore('localStorage', KEY, buildState(false));
+  }
+  function loadState() {
+    var a = readStore('sessionStorage', KEY);
+    var b = readStore('localStorage', KEY);
+    if (a && b) return (b.ts || 0) > (a.ts || 0) ? b : a;
+    return a || b;
+  }
+  wb.syncSize = layoutBoard;
+  wb._flush = flushLocal;
+  wb._sync = function () { syncTiles(); };
+  wb._rescue = function () { rescueToolbar(); };
+  if (!wb._pinBound) {
+    wb._pinBound = true;
+    var pinNow = function () { if (wb._pin) wb._pin(); };
+    window.addEventListener('resize', pinNow);
+    window.addEventListener('scroll', pinNow, { passive: true });
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', function () { pinNow(); if (wb._rescue) wb._rescue(); });
+      window.visualViewport.addEventListener('scroll', pinNow);
+    }
+  }
+  wb._fold = function () {
+    if (performance.now() < (wb._noFold || 0)) { zeroScroll(); wb._resid = scrollOffset(); return; }   // 刚归位：外部滚动一律丢弃
+    if (!wb._lk) return;
+    if (!absorbScroll()) return;
+    clampView();
+    applyView();
+    updateBars();
+  };
+  if (!wb._scrBound) {   // 未锁定时页面靠系统滚动：滚动后也要同步瓦片
+    wb._scrBound = true;
+    window.addEventListener('scroll', function () {
+      if (wb._scr) return;
+      wb._scr = requestAnimationFrame(function () { wb._scr = 0; if (wb._fold) wb._fold(); if (wb._sync) wb._sync(); if (wb._rescue) wb._rescue(); });
+    }, { capture: true, passive: true });
+  }
+  if (!wb._flushBound) {
+    wb._flushBound = true;
+    window.addEventListener('pagehide', function () { if (wb._flush) wb._flush(); });
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'hidden' && wb._flush) wb._flush();
+    });
+  }
+  wb.getPos = getPos;
+  wb.inCanvas = inCanvas;
+
+  /* ───────── 背面避让：背面出现时只执行一次，之后不再运行 ───────── */
+  // 按“擦除后的真实像素”测量最低墨迹：在独立的小画布上按顺序重放全部笔画（含橡皮），
+  // 再从下往上分条扫描，所以被擦掉的笔迹不会计入；内存只与一条横带相关，不会整张读取。
+  function measureInkY() {
+    var ib = inkBounds();
+    if (!ib || ib.y1 <= 0) return 0;
+    var upper = ib.y1, bx = ib.x0 - 2, by = ib.y0 - 2;   // 离屏画布只覆盖墨迹范围
+    var cssW = Math.max(1, ib.x1 + 2 - bx);
+    var cssH = Math.max(1, upper + 4 - by);
+    var k = 0.5;
+    var W = Math.ceil(cssW * k), H = Math.ceil(cssH * k);
+    while (W * H > 4000000 && k > 0.1) {
+      k *= 0.75;
+      W = Math.ceil(cssW * k);
+      H = Math.ceil(cssH * k);
+    }
+    var off = document.createElement('canvas');
+    off.width = Math.max(1, W);
+    off.height = Math.max(1, H);
+    var octx = off.getContext('2d');
+    if (!octx) return upper;
+    octx.setTransform(k, 0, 0, k, -k * bx, -k * by);
+    for (var i = 0; i < wb.strokes.length; i++) strokeOn(octx, wb.strokes[i]);
+    var BAND = 32, y1 = off.height;
+    while (y1 > 0) {
+      var y0 = Math.max(0, y1 - BAND);
+      var d;
+      try { d = octx.getImageData(0, y0, off.width, y1 - y0).data; } catch (e) { return upper; }
+      for (var row = y1 - y0 - 1; row >= 0; row--) {
+        var base = row * off.width * 4;
+        for (var x = 0; x < off.width; x++) {
+          if (d[base + x * 4 + 3] > 16) return Math.ceil((y0 + row + 1) / k) + by + 2;
+        }
+      }
+      y1 = y0;
+    }
+    return 0;
+  }
+  function doAvoid() {
+    var spacer = document.getElementById('wb-answer-spacer');
+    if (!spacer) return;
+    var y = wb.strokes.length ? measureInkY() : 0;
+    if (y <= 0) { spacer.style.height = '0px'; return; }
+    var need = card.getBoundingClientRect().top + y * (view.s || 1) - spacer.getBoundingClientRect().top;
+    spacer.style.height = need > 0 ? Math.ceil(need) + 'px' : '0px';
+  }
+  // 等页面、字体就绪后执行唯一一次；此后不再有任何定时器/监听触发避让
+  function avoidOnce() {
+    var done = false;
+    function run() {
+      if (done) return;
+      done = true;
+      requestAnimationFrame(function () {
+        doAvoid();
+        layoutBoard();   // 避让撑高了内容，画板按新的内容高度重新布局
+        rescueToolbar();
+        [250, 900, 2200].forEach(function (ms) { setTimeout(rescueToolbar, ms); });   // 布局稳定后再确认几次
+      });
+    }
+    function afterFonts() {
+      try {
+        if (document.fonts && document.fonts.ready) document.fonts.ready.then(run);
+        else run();
+      } catch (e) { run(); }
+      setTimeout(run, 800);
+    }
+    if (document.readyState === 'complete') {
+      afterFonts();
+    } else {
+      window.addEventListener('load', afterFonts, { once: true });
+      setTimeout(run, 2500);
+    }
+  }
+
+  function applyCardTouch() {
+    var v, root;
+    if (wb.paused) { v = ''; root = ''; }                              // 暂停：完全交给页面（可选字、可缩放）
+    else if (wb.allowFinger || wb._lk) { v = 'none'; root = 'none'; }  // 脚本接管手指
+    else { v = ''; root = 'pan-x pan-y'; }                             // 仅手写笔：系统滚动保留，但禁止浏览器双指缩放
+    if (card.style.touchAction !== v) card.style.touchAction = v;
+    var h = document.documentElement;
+    // 在根元素上设置，才能覆盖画板之外（卡片方框之外）的区域，那里原本仍可被浏览器缩放
+    if (h.style.touchAction !== root) h.style.touchAction = root;
+  }
+
+  try {
+    wb._measured = false;
+    view.s = 1; view.tx = 0; view.ty = 0;
+    wb.bk = 1;
+    applyView();
+    zeroScroll();
+    wb._resid = scrollOffset();
+    wb._vvC = { x: 0, y: 0 };
+    if (isBack) {
+      var st = loadState();
+      if (st) {
+        if (st.strokes) wb.strokes = st.strokes;
+        if (st.undo) wb.undo = st.undo;
+      }
+      wb.bk = 1;
+      view.s = 1; view.tx = 0; view.ty = 0;
+      applyView();
+      rebuildInkTiles();
+      layoutBoard();      // 按笔迹范围自动选择能盖住所有笔迹的最小倍数 k；从卡片原位开始显示
+      applyCardTouch();
+      avoidOnce();
+    } else {
+      wb.strokes = [];
+      wb.undo = [];
+      wb.cur = null;
+      wb.mode = null;
+      wb.drawing = false;
+      wb.bk = 1;
+      view.s = 1; view.tx = 0; view.ty = 0;
+      applyView();
+      clearTiles();
+      layoutBoard();
+      applyCardTouch();
+      saveState();
+    }
+  } catch (initErr) {
+    try { console.error('whiteboard init', initErr); } catch (e2) {}
+  }
+
+  if (window.ResizeObserver) {
+    if (wb._ro) wb._ro.disconnect();
+    wb._ro = new ResizeObserver(function () {
+      wb.syncSize(false);
+      if (!wb.gesturing) refitToolbar();
+      updateBars();
+    });
+    wb._ro.observe(card);
+  }
+  if (!wb._resizeBound) {
+    wb._resizeBound = true;
+    window.addEventListener('resize', function () {
+      if (wb.gesturing) return;
+      wb.syncSize(false);
+      updateBars();
+      if (wb.toolbar && wb.tbEdge) applyDock(true);
+    });
+  }
+
+  function updateToolbar() {
+    var tb = wb.toolbar;
+    if (!tb) return;
+    var pen = tb.querySelector('[data-pen]');
+    var er = tb.querySelector('[data-erase]');
+    var fg = tb.querySelector('[data-finger]');
+    if (pen) pen.classList.toggle('active', wb.tool === 'pen');
+    if (er) {
+      er.classList.toggle('active', wb.tool === 'eraser');
+      er.textContent = wb.eraseMode === 'area' ? '🧽' : '🧹';
+      er.title = '橡皮 · ' + (wb.eraseMode === 'area' ? '区域擦除' : '整笔擦除') + '（再次点击切换）';
+    }
+    if (fg) {
+      fg.textContent = wb.allowFinger ? '👆' : '✍️';
+      fg.title = wb.allowFinger ? '手指可写 + 两指缩放/滚动（点击切回仅手写笔）' : '仅手写笔（点击允许手指书写）';
+      fg.classList.toggle('active', wb.allowFinger);
+    }
+    applyPeek();
+  }
+
+  function syncPanel() {
+    var p = wb.panel;
+    if (!p) return;
+    var ci = p.querySelector('#wb-color');
+    if (ci) ci.value = /^#[0-9a-f]{6}$/i.test(wb.penColor) ? wb.penColor : '#111111';
+    var wi = p.querySelector('#wb-width');
+    if (wi) wi.value = wb.penWidth;
+    var wv = p.querySelector('#wb-width-val');
+    if (wv) wv.textContent = String(wb.penWidth);
+    var pc = p.querySelector('#wb-pressure');
+    if (pc) pc.checked = !!wb.penPressure;
+    var ps = p.querySelector('#wb-erase-shot');
+    if (ps) ps.checked = !!wb.eraseOneShot;
+    var sws = p.querySelectorAll('.wb-sw');
+    for (var i = 0; i < sws.length; i++) {
+      sws[i].classList.toggle('on', String(sws[i].getAttribute('data-c')).toLowerCase() === String(wb.penColor).toLowerCase());
+    }
+  }
+  function openPanel() {
+    var p = wb.panel;
+    if (!p) return;
+    p.style.display = 'block';
+    wb.panelOpen = true;
+    syncPanel();
+    var r = { left: 16, top: UH() - 120, bottom: UH() - 80 };
+    if (wb.toolbar) { var r1 = wb.toolbar.getBoundingClientRect(), vo = vvOff(); r = { left: r1.left - vo.x, top: r1.top - vo.y, bottom: r1.bottom - vo.y }; }
+    var pw = p.offsetWidth || 210, ph = p.offsetHeight || 130;
+    var left = Math.min(Math.max(8, r.left), Math.max(8, UW() - pw - 8));
+    var top = r.top - ph - 8;
+    if (top < 8) top = Math.min((r.bottom || r.top + 44) + 8, Math.max(8, UH() - ph - 8));
+    p.style.left = left + 'px';
+    p.style.top = top + 'px';
+  }
+  function closePanel() {
+    if (wb.panel) wb.panel.style.display = 'none';
+    wb.panelOpen = false;
+    scheduleReclapse();
+  }
+  function togglePanel() {
+    if (wb.panelOpen) closePanel(); else openPanel();
+  }
+
+  /* ───────── 工具栏位置 / 收起状态：自动保存 ───────── */
+  function saveTbPos() {
+    var tb = wb.toolbar;
+    if (!tb || !tb.style.left || !tb.style.top) return;
+    writePersist(KEY_POS, {
+      l: tb.style.left, t: tb.style.top, e: wb.tbEdge || '',
+      c: (wb.tbEdge && tb.classList.contains('wb-collapsed')) ? 1 : 0
+    });
+  }
+
+  function setCollapsed(on, noSave) {
+    var tb = wb.toolbar;
+    if (!tb) return;
+    if (on && wb.tbEdge) {
+      var w = tb.offsetWidth, h = tb.offsetHeight;
+      var d = 0;
+      // 完全移出屏幕：收起期间只显示独立的 #wb-peek 快捷图标
+      if (wb.tbEdge === 'left' || wb.tbEdge === 'right') d = w + 8;
+      else d = h + 8;
+      var t = '';
+      if (wb.tbEdge === 'right') t = 'translateX(' + d + 'px)';
+      else if (wb.tbEdge === 'left') t = 'translateX(' + (-d) + 'px)';
+      else if (wb.tbEdge === 'bottom') t = 'translateY(' + d + 'px)';
+      else if (wb.tbEdge === 'top') t = 'translateY(' + (-d) + 'px)';
+      tb.style.transform = t;
+      tb.classList.add('wb-collapsed');
+    } else {
+      tb.style.transform = '';
+      tb.classList.remove('wb-collapsed');
+    }
+    applyPeek();
+    if (!noSave) saveTbPos();
+  }
+  function expandNow() {
+    var tb = wb.toolbar;
+    if (!tb) return;
+    tb.style.transition = 'none';
+    tb.style.transform = '';
+    tb.classList.remove('wb-collapsed');
+    void tb.offsetWidth;
+    tb.style.transition = '';
+  }
+  function scheduleReclapse() {
+    var tb = wb.toolbar;
+    if (!tb || !wb.tbEdge) return;
+    clearTimeout(wb._recollapseTimer);
+    wb._recollapseTimer = setTimeout(function () {
+      if (wb.panelOpen || wb.drawing || wb.gesturing) return;
+      setCollapsed(true);
+    }, 2600);
+  }
+
+  // ── 收起态露出的快捷图标：图案与当前画布状态（写字 / 橡皮）一致 ──
+  function peekState() {
+    if (wb.paused) {
+      return { icon: '🚫', label: '画板已暂停（用于复制文字）｜向屏内拖动恢复' };
+    }
+    if (wb.tool === 'eraser') {
+      return {
+        icon: wb.eraseMode === 'area' ? '🧽' : '🧹',
+        label: '当前：橡皮 · ' + (wb.eraseMode === 'area' ? '区域擦除' : '整笔擦除')
+      };
+    }
+    return {
+      icon: wb.allowFinger ? '👆' : '✍️',
+      label: '当前：写字 · ' + (wb.allowFinger ? '手指可写' : '仅手写笔')
+    };
+  }
+
+  function applyPeek() {
+    var pk = wb.peek, tb = wb.toolbar;
+    if (!pk) return;
+    if (!tb || !wb.tbEdge || !tb.classList.contains('wb-collapsed')) {
+      pk.style.display = 'none';
+      return;
+    }
+    var st = peekState();
+    pk.textContent = st.icon;
+    pk.title = wb.paused ? st.label : st.label + '｜单击切换写字/橡皮 · 长按切' +
+      (wb.tool === 'eraser' ? '区域/整笔' : '手指/手写笔') + ' · 向内拖拽展开 · 向屏外拖动暂停画板 · 沿吸附边拖动：卡片归位';
+    var vw = UW(), vh = UH();
+    var x = parseFloat(tb.style.left), y = parseFloat(tb.style.top);
+    if (isNaN(x)) x = 8;
+    if (isNaN(y)) y = 8;
+    var e = wb.tbEdge;
+    var maxX = Math.max(2, vw - PEEK - 2);
+    var maxY = Math.max(2, vh - PEEK - 2);
+    if (e === 'right') {
+      pk.style.left = Math.max(2, vw - PEEK - 4) + 'px';
+      pk.style.top = Math.min(Math.max(2, y), maxY) + 'px';
+    } else if (e === 'left') {
+      pk.style.left = '4px';
+      pk.style.top = Math.min(Math.max(2, y), maxY) + 'px';
+    } else if (e === 'top') {
+      pk.style.top = '4px';
+      pk.style.left = Math.min(Math.max(2, x), maxX) + 'px';
+    } else {
+      pk.style.top = Math.max(2, vh - PEEK - 4) + 'px';
+      pk.style.left = Math.min(Math.max(2, x), maxX) + 'px';
+    }
+    pk.style.display = 'flex';
+    if (pk.style.outline) pk.style.outline = '';   // 不再有状态包边
+  }
+
+  // 写字 / 橡皮 切换（露出图标与 S Pen 侧键共用同一逻辑）
+  function toggleWriteErase() {
+    if (wb.eraseOneShot) {
+      wb.tool = 'eraser';
+    } else {
+      wb.tool = (wb.tool === 'eraser') ? 'pen' : 'eraser';
+    }
+    updateToolbar();
+    saveSettings();
+    applyPeek();
+  }
+
+  // 暂停 / 恢复画板：暂停时隐藏笔迹、画板不再接收任何书写与手势，页面文字可正常选择复制
+  function setPaused(on) {
+    on = !!on;
+    if (on === wb.paused) return;
+    wb.paused = on;
+    wb.layer.style.visibility = on ? 'hidden' : '';
+    if (on) {
+      if (wb.drawing) {          // 丢弃正在进行的一笔
+        wb.cur = null; wb.mode = null; wb.drawing = false; wb.activeId = null;
+      }
+      wb.gesturing = false;
+      closePanel();
+    }
+    applyView();   // 暂停时退出锁定模式（折算回系统滚动，页面可正常滚动、选字）；恢复时重新进入
+    applyCardTouch();
+    updateToolbar();
+    updateBars();
+    try { if (navigator.vibrate) navigator.vibrate(15); } catch (e) {}
+  }
+
+  // 单击露出图标：只在写字 / 橡皮之间切（一次性橡皮模式下仅激活橡皮）
+  function doPeekClick() {
+    if (wb.paused) return;
+    toggleWriteErase();
+    scheduleReclapse();
+  }
+
+  // 长按露出图标：按当前状态切次级选项
+  //   写字状态 → 手指可写 / 仅手写笔
+  //   橡皮状态 → 区域擦除 / 整笔擦除
+  function doPeekLong() {
+    if (wb.tool === 'eraser') {
+      wb.eraseMode = (wb.eraseMode === 'area' ? 'stroke' : 'area');
+    } else {
+      wb.allowFinger = !wb.allowFinger;
+      if (!wb.allowFinger) { view.s = 1; view.tx = 0; view.ty = 0; applyView(); }
+      applyCardTouch();
+      wb.syncSize(false);
+    }
+    updateToolbar();
+    saveSettings();
+    scheduleReclapse();
+  }
+
+  function setTbOffset(d) {
+    var tb = wb.toolbar;
+    if (!tb) return;
+    var t = '';
+    if (wb.tbEdge === 'right') t = 'translateX(' + d + 'px)';
+    else if (wb.tbEdge === 'left') t = 'translateX(' + (-d) + 'px)';
+    else if (wb.tbEdge === 'top') t = 'translateY(' + (-d) + 'px)';
+    else if (wb.tbEdge === 'bottom') t = 'translateY(' + d + 'px)';
+    tb.style.transform = t;
+  }
+
+  // 收起态图标：单击 / 长按 / 向内拖拽展开
+  function bindPeek(pk) {
+    var press = null;
+
+    function inward(dx, dy) {
+      if (wb.tbEdge === 'right') return -dx;
+      if (wb.tbEdge === 'left') return dx;
+      if (wb.tbEdge === 'top') return dy;
+      return -dy;
+    }
+
+    pk.addEventListener('pointerdown', function (e) {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      var cur = { id: e.pointerId, sx: e.clientX, sy: e.clientY, moved: false, pulling: false, long: false, full: 0 };
+      press = cur;
+      pk.classList.add('wb-peek-down');
+      clearTimeout(wb._peekTimer);
+      wb._peekTimer = setTimeout(function () {
+        // 只对当前这一次按压生效，避免残留定时器重复触发
+        if (press !== cur || cur.moved || wb.paused) return;
+        cur.long = true;
+        pk.classList.remove('wb-peek-down');
+        pk.classList.add('wb-peek-long');
+        setTimeout(function () { pk.classList.remove('wb-peek-long'); }, 280);
+        doPeekLong();
+      }, 480);
+      if (e.cancelable) e.preventDefault();
+    });
+
+    window.addEventListener('pointermove', function (e) {
+      if (!press || e.pointerId !== press.id) return;
+      var dx = e.clientX - press.sx, dy = e.clientY - press.sy;
+      if (!press.moved) {
+        if (Math.abs(dx) + Math.abs(dy) < 6) return;
+        press.moved = true;
+        clearTimeout(wb._peekTimer);
+        pk.classList.remove('wb-peek-down');
+      }
+      var inw = inward(dx, dy);
+      // 沿吸附边（平行于该边）拖动 → 开/关惯性平移；先根据主方向判定，避免和“向内展开 / 向外暂停”混淆
+      var alg = (wb.tbEdge === 'left' || wb.tbEdge === 'right') ? dy : dx;
+      if (!press.dir && !press.pulling) {
+        if (Math.abs(alg) + Math.abs(inw) < 10) return;
+        press.dir = Math.abs(alg) > 1.2 * Math.abs(inw) ? 'along' : 'across';
+      }
+      if (press.dir === 'along') {
+        if (Math.abs(alg) >= 24 && !press.done) { press.done = true; homeGesture(); }
+        if (e.cancelable) e.preventDefault();
+        return;
+      }
+      if (wb.paused) {
+        // 暂停状态：向屏内拖动 → 恢复画板（图标恢复，工具栏仍保持收起）
+        if (inw >= 20 && !press.done) { press.done = true; setPaused(false); }
+        if (e.cancelable) e.preventDefault();
+        return;
+      }
+      if (!press.pulling) {
+        // 工作状态：向屏外拖动 → 暂停画板
+        if (-inw >= 20 && !press.done) {
+          press.done = true;
+          setPaused(true);
+          if (e.cancelable) e.preventDefault();
+          return;
+        }
+        if (press.done) return;
+        if (inw < 6) return;
+        var tb0 = wb.toolbar;
+        if (!tb0) return;
+        press.pulling = true;
+        press.full = (wb.tbEdge === 'left' || wb.tbEdge === 'right') ? tb0.offsetWidth + 8 : tb0.offsetHeight + 8;
+        tb0.classList.remove('wb-collapsed');
+        tb0.style.transition = 'none';
+        pk.style.display = 'none';
+      }
+      if (e.cancelable) e.preventDefault();
+      setTbOffset(Math.max(0, press.full - inward(dx, dy)));
+    }, { capture: true, passive: false });
+
+    function release(e) {
+      if (!press || e.pointerId !== press.id) return;
+      clearTimeout(wb._peekTimer);
+      var p = press;
+      press = null;
+      pk.classList.remove('wb-peek-down');
+      if (p.pulling) {
+        var tb = wb.toolbar;
+        if (tb) {
+          tb.classList.remove('wb-collapsed');
+          tb.style.transition = '';
+          tb.style.transform = '';
+        }
+        saveTbPos();
+        applyPeek();
+        scheduleReclapse();
+        return;
+      }
+      if (p.moved || p.long) return;
+      doPeekClick();
+    }
+    window.addEventListener('pointerup', release, { capture: true });
+    window.addEventListener('pointercancel', release, { capture: true });
+  }
+
+  function applyDock(save) {
+    var tb = wb.toolbar;
+    if (!tb) return;
+    expandNow();
+    var vw = UW(), vh = UH();
+    var w = tb.offsetWidth, h = tb.offsetHeight;
+    var r0 = tb.getBoundingClientRect(), vo = vvOff();
+    var r = { left: r0.left - vo.x, right: r0.right - vo.x, top: r0.top - vo.y, bottom: r0.bottom - vo.y };
+    var dl = r.left, dr = vw - r.right, dt = r.top, db = vh - r.bottom;
+    var m = Math.min(dl, dr, dt, db);
+    var left = r.left, top = r.top, edge = '';
+    if (m <= SNAP) {
+      if (m === dl) { left = 8; edge = 'left'; }
+      else if (m === dr) { left = vw - w - 8; edge = 'right'; }
+      else if (m === dt) { top = 8; edge = 'top'; }
+      else { top = vh - h - 8; edge = 'bottom'; }
+    }
+    left = Math.max(2, Math.min(left, vw - w - 2));
+    top = Math.max(2, Math.min(top, vh - h - 2));
+    tb.style.left = left + 'px';
+    tb.style.top = top + 'px';
+    tb.style.right = 'auto';
+    tb.style.bottom = 'auto';
+    wb.tbEdge = edge;
+    setCollapsed(!!edge, true);
+    if (save) saveTbPos();
+    if (wb.panelOpen) openPanel();
+  }
+
+  // 恢复上次的位置 / 贴边 / 收起状态；屏幕尺寸变了也会夹紧到可见范围，而不是丢弃
+  function restorePos(tb) {
+    try {
+      var p = readPersist(KEY_POS);
+      if (!p) return;
+      var x = parseFloat(p.l), y = parseFloat(p.t);
+      if (isNaN(x) || isNaN(y)) return;
+      var vw = UW(), vh = UH();
+      var w = tb.offsetWidth, h = tb.offsetHeight;
+      var e = EDGES.indexOf(p.e) >= 0 ? p.e : '';
+      x = clamp(x, 2, Math.max(2, vw - w - 2));
+      y = clamp(y, 2, Math.max(2, vh - h - 2));
+      if (e === 'left') x = 8;
+      else if (e === 'right') x = Math.max(2, vw - w - 8);
+      else if (e === 'top') y = 8;
+      else if (e === 'bottom') y = Math.max(2, vh - h - 8);
+      tb.style.left = x + 'px';
+      tb.style.top = y + 'px';
+      tb.style.right = 'auto';
+      tb.style.bottom = 'auto';
+      if (e) {
+        wb.tbEdge = e;
+        if (p.c) {
+          tb.style.transition = 'none';
+          void tb.offsetWidth;
+          setCollapsed(true, true);
+          tb.style.transition = '';
+        } else {
+          scheduleReclapse();
+        }
+      }
+    } catch (err) {}
+  }
+
+  // 工具栏若落在可见区域之外（例如放大时视口被撑大后保存了错误位置），拉回屏幕内
+  function rescueToolbarPos() {
+    var tb = wb.toolbar;
+    if (!tb) return;
+    var x = parseFloat(tb.style.left), y = parseFloat(tb.style.top);
+    if (isNaN(x) || isNaN(y)) return;
+    var vw = UW(), vh = UH();
+    if (x >= 0 && y >= 0 && x <= vw - 30 && y <= vh - 30) return;
+    tb.style.left = clamp(x, 2, Math.max(2, vw - tb.offsetWidth - 2)) + 'px';
+    tb.style.top = clamp(y, 2, Math.max(2, vh - tb.offsetHeight - 2)) + 'px';
+    if (wb.tbEdge) applyDock(true); else saveTbPos();
+  }
+
+  // 看护：用元素的真实位置判断工具栏（展开时）或露出的小图标（收起时）是否还在可视范围内；
+  // 不在就重置到右边缘中部并收起。不依赖任何保存的坐标，所以不管是什么原因跑出屏幕，都会被拉回来。
+  function rectVisible(r) {
+    var vw = UW(), vh = UH(), vo = vvOff();
+    return r.width > 0 && r.height > 0 && r.right - vo.x > 4 && r.left - vo.x < vw - 4 && r.bottom - vo.y > 4 && r.top - vo.y < vh - 4;
+  }
+  function ensureToolbarVisible() {
+    pinUI();
+    var tb = wb.toolbar;
+    if (!tb) return;
+    var collapsed = !!wb.tbEdge && tb.classList.contains('wb-collapsed');
+    if (collapsed) applyPeek();
+    var el = collapsed ? wb.peek : tb;
+    if (!el) return;
+    if (rectVisible(el.getBoundingClientRect())) return;
+    expandNow();
+    var w = tb.offsetWidth || 44, h = tb.offsetHeight || 44;
+    tb.style.left = Math.max(2, UW() - w - 8) + 'px';
+    tb.style.top = Math.max(2, Math.round((UH() - h) / 2)) + 'px';
+    tb.style.right = 'auto';
+    tb.style.bottom = 'auto';
+    wb.tbEdge = 'right';
+    setCollapsed(true, true);
+    saveTbPos();
+  }
+  function rescueToolbar() {
+    rescueToolbarPos();
+    ensureToolbarVisible();
+  }
+
+  // 滚动条出现/消失后，让已贴边的工具栏重新贴合可视区边缘（不展开、不改变收起状态）
+  function refitToolbar() {
+    var tb = wb.toolbar;
+    if (!tb || !wb.tbEdge) return;
+    var x = parseFloat(tb.style.left), y = parseFloat(tb.style.top);
+    if (isNaN(x) || isNaN(y)) return;
+    var w = tb.offsetWidth, h = tb.offsetHeight, vw = UW(), vh = UH();
+    if (wb.tbEdge === 'right') x = vw - w - 8;
+    else if (wb.tbEdge === 'left') x = 8;
+    else if (wb.tbEdge === 'top') y = 8;
+    else if (wb.tbEdge === 'bottom') y = vh - h - 8;
+    x = clamp(x, 2, Math.max(2, vw - w - 2));
+    y = clamp(y, 2, Math.max(2, vh - h - 2));
+    if (x + 'px' === tb.style.left && y + 'px' === tb.style.top) return;
+    tb.style.left = x + 'px';
+    tb.style.top = y + 'px';
+    applyPeek();
+    saveTbPos();
+  }
+
+  function bindDrag(tb) {
+    var drag = null;
+    tb.addEventListener('pointerdown', function (e) {
+      wb._justDragged = false;
+      if (e.button !== undefined && e.button !== 0) return;
+      var r = tb.getBoundingClientRect(), vo = vvOff();
+      drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: r.left - vo.x, oy: r.top - vo.y, moved: false };
+      tb.classList.add('wb-grabbing');
+    });
+    function onMove(e) {
+      if (!drag || e.pointerId !== drag.id) return;
+      var dx = e.clientX - drag.sx, dy = e.clientY - drag.sy;
+      if (!drag.moved) {
+        if (Math.abs(dx) + Math.abs(dy) < 6) return;
+        drag.moved = true;
+        closePanel();
+      }
+      if (e.cancelable) e.preventDefault();
+      var w = tb.offsetWidth, h = tb.offsetHeight;
+      var maxX = Math.max(2, UW() - w - 2);
+      var maxY = Math.max(2, UH() - h - 2);
+      tb.style.left = Math.min(Math.max(2, drag.ox + dx), maxX) + 'px';
+      tb.style.top = Math.min(Math.max(2, drag.oy + dy), maxY) + 'px';
+      tb.style.right = 'auto';
+      tb.style.bottom = 'auto';
+    }
+    function onUp(e) {
+      if (!drag || e.pointerId !== drag.id) return;
+      var moved = drag.moved;
+      drag = null;
+      tb.classList.remove('wb-grabbing');
+      if (moved) {
+        wb._justDragged = true;
+        applyDock(true);
+      } else {
+        scheduleReclapse();
+      }
+    }
+    window.addEventListener('pointermove', onMove, { capture: true, passive: false });
+    window.addEventListener('pointerup', onUp, { capture: true });
+    window.addEventListener('pointercancel', onUp, { capture: true });
+  }
+
+  var ui = wb.ui;
+  if (!ui) {
+    ui = document.createElement('div');
+    ui.id = 'wb-ui';
+    ui.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;overflow:visible;z-index:2147483000;pointer-events:none;';
+    wb.ui = ui;
+  }
+  if (ui.parentNode !== host) host.appendChild(ui);
+  wb._pin = pinUI;
+  pinUI();
+  var tb = wb.toolbar;
+  // 迁移到 UI 根下（旧版本可能挂在 <html> 或 body）
+  if (tb && tb.parentNode && tb.parentNode !== ui) ui.appendChild(tb);
+  if (wb.panel && wb.panel.parentNode && wb.panel.parentNode !== ui) ui.appendChild(wb.panel);
+
+  if (!tb || !tb.isConnected) {
+    tb = document.createElement('div');
+    tb.id = 'wb-toolbar';
+    tb.innerHTML =
+      '<button data-pen class="wb-btn" title="画笔设置">🎨</button>' +
+      '<button data-erase class="wb-btn" title="橡皮">🧽</button>' +
+      '<button data-finger class="wb-btn" title="仅手写笔">✍️</button>' +
+      '<button data-undo class="wb-btn" title="撤销">↩️</button>' +
+      '<button data-clear class="wb-btn" title="清空">🗑️</button>' +
+      '<button data-shot class="wb-btn" title="截图：笔迹 + 卡片内容">📷</button>';
+    tb.style.position = 'fixed';
+    tb.style.pointerEvents = 'auto';
+    ui.appendChild(tb);
+    wb.toolbar = tb;
+    bindDrag(tb);
+    restorePos(tb);
+
+    var panel = document.createElement('div');
+    panel.id = 'wb-panel';
+    var swHTML = '';
+    for (var ci2 = 0; ci2 < COLORS.length; ci2++) {
+      swHTML += '<button class="wb-sw" data-c="' + COLORS[ci2] + '" style="background:' + COLORS[ci2] + '"></button>';
+    }
+    panel.innerHTML =
+      '<div class="wb-row"><span class="wb-label">颜色</span>' +
+        '<span class="wb-swatches">' + swHTML + '</span>' +
+        '<input type="color" id="wb-color" value="#111111">' +
+      '</div>' +
+      '<div class="wb-row"><span class="wb-label">粗细</span>' +
+        '<input type="range" id="wb-width" min="1" max="12" step="0.5">' +
+        '<span id="wb-width-val"></span>' +
+      '</div>' +
+      '<div class="wb-row"><label><input type="checkbox" id="wb-pressure"> 压感（仅手写笔）</label></div>' +
+      '<div class="wb-row"><label><input type="checkbox" id="wb-erase-shot"> 橡皮用一次后自动切回画笔</label></div>';
+    panel.style.position = 'fixed';
+    panel.style.pointerEvents = 'auto';
+    ui.appendChild(panel);
+    wb.panel = panel;
+
+    panel.addEventListener('click', function (e) {
+      var b = e.target && e.target.closest ? e.target.closest('.wb-sw') : null;
+      if (!b) return;
+      wb.penColor = b.getAttribute('data-c');
+      wb.tool = 'pen';
+      syncPanel();
+      updateToolbar();
+      saveSettings();
+    });
+    panel.querySelector('#wb-color').addEventListener('input', function () {
+      wb.penColor = this.value;
+      wb.tool = 'pen';
+      syncPanel();
+      updateToolbar();
+      saveSettings();
+    });
+    panel.querySelector('#wb-width').addEventListener('input', function () {
+      wb.penWidth = parseFloat(this.value) || 2.5;
+      wb.tool = 'pen';
+      syncPanel();
+      updateToolbar();
+      saveSettings();
+    });
+    panel.querySelector('#wb-pressure').addEventListener('change', function () {
+      wb.penPressure = this.checked;
+      saveSettings();
+    });
+    panel.querySelector('#wb-erase-shot').addEventListener('change', function () {
+      wb.eraseOneShot = this.checked;
+      saveSettings();
+    });
+
+    tb.addEventListener('click', function (e) {
+      if (wb._suppressClick) { wb._suppressClick = false; return; }
+      if (wb._justDragged) { wb._justDragged = false; return; }
+      var b = e.target && e.target.closest ? e.target.closest('button') : null;
+      if (!b || !tb.contains(b)) return;
+      if (b.hasAttribute('data-pen')) {
+        wb.tool = 'pen';
+        togglePanel();
+      } else if (b.hasAttribute('data-erase')) {
+        if (wb.tool !== 'eraser') wb.tool = 'eraser';
+        else wb.eraseMode = (wb.eraseMode === 'area' ? 'stroke' : 'area');
+      } else if (b.hasAttribute('data-finger')) {
+        if (!wb.eraseOneShot && wb.tool === 'eraser') {
+          // 未勾选「橡皮用一次自动切回」：这次点击只退出橡皮，保持当前设备模式
+          wb.tool = 'pen';
+        } else {
+          wb.tool = 'pen';                     // 切设备模式时取消橡皮激活
+          wb.allowFinger = !wb.allowFinger;
+          if (!wb.allowFinger) { view.s = 1; view.tx = 0; view.ty = 0; applyView(); }
+          applyCardTouch();
+          wb.syncSize(false);
+        }
+      } else if (b.hasAttribute('data-undo')) {
+        doUndo();
+      } else if (b.hasAttribute('data-clear')) {
+        clearAll();
+      } else if (b.hasAttribute('data-shot')) {
+        takeShot();
+      }
+      updateToolbar();
+      saveSettings();
+      scheduleReclapse();
+    });
+
+    window.addEventListener('pointerdown', function (e) {
+      if (!wb.panelOpen) return;
+      var t = e.target;
+      if (t && t.closest && (t.closest('#wb-panel') || t.closest('[data-pen]'))) return;
+      closePanel();
+    }, { capture: true });
+  }
+
+  // 收起态快捷图标（独立于工具栏，避免随工具栏移出屏幕）
+  var pk = wb.peek;
+  if (!pk) {
+    pk = document.createElement('div');
+    pk.id = 'wb-peek';
+    wb.peek = pk;
+  }
+  pk.style.position = 'fixed';
+  pk.style.pointerEvents = 'auto';
+  if (pk.parentNode !== ui) ui.appendChild(pk);
+  if (!wb._peekBound) {
+    wb._peekBound = true;
+    bindPeek(pk);
+  }
+  // 滚动条（锁定模式用）：底部横向、右侧纵向
+  var hb = wb.hbar;
+  if (!hb) {
+    hb = document.createElement('div');
+    hb.id = 'wb-hbar';
+    hb.style.cssText = 'position:fixed;left:8px;right:26px;bottom:0;height:18px;z-index:2147483000;display:none;touch-action:none;pointer-events:auto;';
+    var th = document.createElement('div');
+    th.id = 'wb-hthumb';
+    th.style.cssText = 'position:absolute;top:6px;height:6px;border-radius:3px;background:rgba(120,120,120,.6);';
+    hb.appendChild(th);
+    wb.hbar = hb;
+    wb.hthumb = th;
+  }
+  if (hb.parentNode !== ui) ui.appendChild(hb);
+  if (!wb._hbBound) { wb._hbBound = true; bindBar(hb, wb.hthumb, 'x'); }
+  var vb = wb.vbar;
+  if (!vb) {
+    vb = document.createElement('div');
+    vb.id = 'wb-vbar';
+    vb.style.cssText = 'position:fixed;top:8px;bottom:26px;right:0;width:18px;z-index:2147483000;display:none;touch-action:none;pointer-events:auto;';
+    var vth = document.createElement('div');
+    vth.id = 'wb-vthumb';
+    vth.style.cssText = 'position:absolute;left:6px;width:6px;border-radius:3px;background:rgba(120,120,120,.6);';
+    vb.appendChild(vth);
+    wb.vbar = vb;
+    wb.vthumb = vth;
+  }
+  if (vb.parentNode !== ui) ui.appendChild(vb);
+  if (!wb._vbBound) { wb._vbBound = true; bindBar(vb, wb.vthumb, 'y'); }
+
+  updateToolbar();
+  rescueToolbar();
+  updateBars();
+
+  if (!wb._bound) {
+    wb._bound = true;
+
+    var gest = null;
+
+    function cancelStroke() {
+      if (!wb.drawing) return;
+      if (wb.mode === 'draw' && wb.cur) {
+        var cb = strokeBB(wb.cur);
+        wb.cur = null;
+        repaintBB(cb, false);
+      }
+      wb.drawing = false;
+      wb.activeId = null;
+      wb.mode = null;
+    }
+
+    function getScroller(el) {
+      while (el && el !== document.body && el !== document.documentElement) {
+        var st = getComputedStyle(el);
+        if (/(auto|scroll)/.test(st.overflowY) && el.scrollHeight > el.clientHeight + 2) return el;
+        el = el.parentElement;
+      }
+      return document.scrollingElement || document.documentElement;
+    }
+
+    // 双指手势（仅“允许手指书写”模式）：只做平移；缩放功能已删除
+    function startGesture(e) {
+      if (e.touches.length < 2) return;
+      var t0 = e.touches[0], t1 = e.touches[1];
+      gest = {
+        lx: (t0.clientX + t1.clientX) / 2,
+        ly: (t0.clientY + t1.clientY) / 2,
+        scroller: getScroller(card),
+        sx: 0, sy: 0, axis: null, zoomed: false
+      };
+      wb._vt = [];
+      wb.gesturing = true;
+    }
+
+    function updateGesture(e) {
+      if (!gest || e.touches.length < 2) return;
+      var t0 = e.touches[0], t1 = e.touches[1];
+      var mx = (t0.clientX + t1.clientX) / 2;
+      var my = (t0.clientY + t1.clientY) / 2;
+      var dmx = mx - gest.lx;
+      var dmy = my - gest.ly;
+      if (Math.abs(dmx) < 1.5) dmx = 0;
+      if (Math.abs(dmy) < 1.5) dmy = 0;
+      if (wb._lk) {            // 锁定模式：双指拖动 = 平移（惯性开启时方向锁定）
+        if (wb.inertia) {
+          gest.sx += dmx; gest.sy += dmy;
+          if (!gest.axis && Math.abs(gest.sx) + Math.abs(gest.sy) > 10) gest.axis = Math.abs(gest.sx) >= Math.abs(gest.sy) ? 'x' : 'y';
+          if (!gest.axis) { dmx = 0; dmy = 0; }
+          else if (gest.axis === 'x') dmy = 0;
+          else dmx = 0;
+        }
+        view.tx += dmx; view.ty += dmy;
+        clampView();
+        applyView();
+        updateBars();
+        if (wb.inertia) vtPush();
+      } else if (dmy) {        // 未锁定：保持系统滚动
+        gest.scroller.scrollTop -= dmy;
+      }
+      gest.lx = mx;
+      gest.ly = my;
+    }
+
+    // 锁定模式下滚轮 / 触控板在横竖两个方向平移（Shift+滚轮 = 横向）；未锁定时交给浏览器原生滚动
+    window.addEventListener('wheel', function (e) {
+      if (wb._pv) return;   // 截图预览打开时，滚轮交给预览自己滚动 / 缩放
+      if (wb.paused || !wb._lk) return;
+      var r = panLimits();
+      if (r.xmax - r.xmin < 1 && r.ymax - r.ymin < 1) return;
+      stopFling();
+      var dx = e.deltaX, dy = e.deltaY;
+      if (e.shiftKey && !dx) { dx = dy; dy = 0; }
+      if (wb.inertia) { if (Math.abs(dx) > Math.abs(dy)) dy = 0; else dx = 0; }   // 方向锁定
+      view.tx = clamp(view.tx - dx, r.xmin, r.xmax);
+      view.ty = clamp(view.ty - dy, r.ymin, r.ymax);
+      applyView();
+      updateBars();
+      if (e.cancelable) e.preventDefault();
+    }, { capture: true, passive: false });
+
+    window.addEventListener('pointerdown', function (e) {
+      if (wb.paused) return;
+      if (wb.drawing || wb.gesturing) return;
+      if (isUI(e.target)) return;
+      if (e.pointerType === 'touch' && !wb.allowFinger) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (!wb.inCanvas(e)) return;
+
+      wb.syncSize(false);
+      var pos = wb.getPos(e);
+      if (!pos) return;
+
+      growIfNeeded(pos);
+
+      var tool = wb.tool;
+      // S Pen 侧键：等同于点一下收起态露出的快捷图标，在写字 / 橡皮之间切换
+      if (e.pointerType === 'pen' && (e.buttons & 32) && !wb._sideLatch) {
+        wb._sideLatch = true;
+        toggleWriteErase();
+        tool = wb.tool;
+      }
+
+      var pr = 0.5;
+      if (e.pointerType === 'pen' && e.pressure > 0 && e.pressure <= 1) pr = e.pressure;
+
+      if (e.pointerType === 'pen') { wb.penActive = true; wb.penId = e.pointerId; }
+      wb.drawing = true;
+      wb.activeId = e.pointerId;
+      wb._strokeWasErase = (tool === 'eraser');
+      if (e.cancelable) e.preventDefault();
+
+      if (tool === 'eraser' && wb.eraseMode === 'stroke') {
+        wb.mode = 'erase-stroke';
+        eraseStrokeAt(pos.x, pos.y);
+        return;
+      }
+
+      wb.mode = 'draw';
+      wb.cur = {
+        t: tool === 'eraser' ? 'eraser' : 'pen',
+        w: tool === 'eraser' ? 26 : wb.penWidth,
+        c: wb.penColor,
+        p: (tool === 'eraser' || !wb.penPressure) ? 0 : 1,
+        a: [[r1(pos.x), r1(pos.y), pr]]
+      };
+      drawStroke(wb.cur);
+    }, { capture: true, passive: false });
+
+    // 把一个采样点加入当前笔画并画出。final=true：抬笔时的最后一个点，距离阈值更小，保证墨迹画到笔尖
+    function addPoint(ev, final) {
+      var pos = wb.getPos(ev);
+      if (!pos) return;
+      var pr = 0.5;
+      if (ev.pointerType === 'pen' && ev.pressure > 0 && ev.pressure <= 1) pr = ev.pressure;
+      var a = wb.cur.a, last = a[a.length - 1];
+      var x = r1(pos.x), y = r1(pos.y);
+      if (dist2(x, y, last[0], last[1]) < (final ? 0.04 : 0.25)) return;   // 0.5px（抬笔时 0.2px）
+      growIfNeeded(pos);
+      a.push([x, y, pr]);
+      drawAppend(wb.cur);
+    }
+    window.addEventListener('pointermove', function (e) {
+      if (!wb.drawing || e.pointerId !== wb.activeId) return;
+      if (e.cancelable) e.preventDefault();
+      // 浏览器每帧只派发一次 pointermove，帧间的真实采样点藏在 getCoalescedEvents() 里；
+      // 不取的话快速连笔时相邻点相隔几十像素，只能连成折线，转折处还会“丢墨”
+      var evs = (typeof e.getCoalescedEvents === 'function') ? e.getCoalescedEvents() : null;
+      if (!evs || !evs.length) evs = [e];
+      if (wb.mode === 'erase-stroke') {
+        for (var m = 0; m < evs.length; m++) {
+          var ep = wb.getPos(evs[m]);
+          if (ep) eraseStrokeAt(ep.x, ep.y);
+        }
+        return;
+      }
+      if (wb.mode !== 'draw' || !wb.cur) return;
+      for (var i = 0; i < evs.length; i++) addPoint(evs[i], false);
+    }, { capture: true, passive: false });
+
+    function end(e) {
+      if (e.pointerId !== wb.activeId) return;
+      if (!(e.buttons & 32)) wb._sideLatch = false;
+      if (wb.mode === 'draw' && wb.cur) {
+        if (e.type === 'pointerup') addPoint(e, true);   // 抬笔位置也算一个点（pointercancel 的坐标不可信，不加）
+        drawFinal(wb.cur);
+        wb.strokes.push(wb.cur);
+        wb.undo.push({ k: 'add' });
+        if (wb.undo.length > 80) wb.undo.shift();
+      }
+      var wasErase = !!wb._strokeWasErase;
+      wb._strokeWasErase = false;
+      wb.cur = null;
+      wb.mode = null;
+      wb.drawing = false;
+      wb.activeId = null;
+      if (e.pointerType === 'pen' && e.pointerId === wb.penId) {
+        wb.penActive = false;
+        wb.penId = null;
+        wb.palmUntil = Date.now() + 400;
+      }
+      // 橡皮用一次后自动切回画笔
+      if (wasErase && wb.eraseOneShot) {
+        wb.tool = 'pen';
+        updateToolbar();
+        saveSettings();
+      }
+      saveState();
+    }
+    window.addEventListener('pointerup', end, { capture: true });
+    window.addEventListener('pointercancel', end, { capture: true });
+
+    window.addEventListener('touchstart', function (e) {
+      if (wb.paused) return;
+      stopFling();   // 新的触摸立即打断正在进行的滑行
+      // 仅手写笔模式且处于锁定模式：单指拖动 = 横竖同时平移，完全跟手
+      if (!wb.allowFinger && wb._lk && e.touches.length === 1 && !wb.penActive && !isUI(e.target)) {
+        wb._vt = [];
+        wb._hp = { x: e.touches[0].clientX, y: e.touches[0].clientY, on: false, axis: null, tx0: view.tx, ty0: view.ty };
+      } else {
+        wb._hp = null;
+      }
+      if (wb.allowFinger) {
+        if (e.touches.length >= 2) {
+          cancelStroke();
+          startGesture(e);
+          if (e.cancelable) e.preventDefault();
+          return;
+        }
+        if (wb.drawing && !isUI(e.target) && e.cancelable) e.preventDefault();
+        return;
+      }
+      if (wb.penActive || Date.now() < (wb.palmUntil || 0)) {
+        if (e.cancelable) e.preventDefault();
+      }
+    }, { capture: true, passive: false });
+
+    window.addEventListener('touchmove', function (e) {
+      if (wb.paused) return;
+      if (wb._hp && !wb.allowFinger && e.touches.length === 1) {
+        var hp = wb._hp, tt = e.touches[0];
+        if (!hp.on && (Math.abs(tt.clientX - hp.x) > 6 || Math.abs(tt.clientY - hp.y) > 6)) hp.on = true;
+        if (hp.on) {
+          var hdx = tt.clientX - hp.x, hdy = tt.clientY - hp.y;
+          if (wb.inertia) {   // 方向锁定：判定主方向后只沿该方向移动
+            if (!hp.axis && (Math.abs(hdx) > 8 || Math.abs(hdy) > 8)) hp.axis = Math.abs(hdx) >= Math.abs(hdy) ? 'x' : 'y';
+            if (!hp.axis) { hdx = 0; hdy = 0; }
+            else if (hp.axis === 'x') hdy = 0;
+            else hdx = 0;
+          }
+          view.tx = hp.tx0 + hdx;
+          view.ty = hp.ty0 + hdy;
+          clampView();
+          applyView();
+          updateBars();
+          if (wb.inertia) vtPush();
+          if (e.cancelable) e.preventDefault();
+          return;
+        }
+      }
+      if (wb.allowFinger) {
+        if (e.touches.length >= 2) {
+          updateGesture(e);
+          if (e.cancelable) e.preventDefault();
+          return;
+        }
+        if (wb.drawing && e.cancelable) e.preventDefault();
+        return;
+      }
+      if (wb.penActive && e.cancelable) e.preventDefault();
+    }, { capture: true, passive: false });
+
+    window.addEventListener('touchend', function (e) {
+      if (e.touches.length === 0) {
+        if (wb._hp && wb._hp.on && wb.inertia && wb._hp.axis) startFling(vtVelocity(), wb._hp.axis);   // 松手后惯性滑行
+        wb._hp = null;
+      }
+      if (!wb.gesturing) return;
+      if (e.touches.length < 2) {
+        if (gest && wb.inertia && gest.axis && !gest.zoomed) startFling(vtVelocity(), gest.axis);
+        gest = null;
+      }
+      if (e.touches.length === 0) {
+        wb.gesturing = false;
+        if (view.s <= 1.0001) { rescueToolbar(); wb.syncSize(false); }
+      }
+    }, { capture: true });
+  }
+})();
+</script>
