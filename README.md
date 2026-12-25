@@ -7,6 +7,8 @@
 > 本项目是个人制作的卡片模板，**不是 Anki 官方项目**，与 Anki 团队无关。
 
 ## 功能
+<img width="796" height="678" alt="QQ1-HD" src="https://github.com/user-attachments/assets/5db455f2-2518-4867-9e8c-088c8ce71ec6" />
+
 
 - 落笔即写，笔迹随卡片内容滚动、缩放
 - 画笔粗细、颜色可调
